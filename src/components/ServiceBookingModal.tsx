@@ -342,15 +342,23 @@ function ServiceBookingModalContent({
                 </div>
                 <p className="text-sm leading-relaxed text-slate-600">{service.description}</p>
                 <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-medium text-slate-500">
-                  {service.location && (
-                    <>
-                      <span className="inline-flex items-center gap-1 font-semibold text-[#008AC4]">
-                        <MapPin className="h-3.5 w-3.5" />
-                        {service.location}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                    </>
-                  )}
+                  {(() => {
+                    const linkedProvider = service.providerId
+                      ? providers.find((p) => p.id === service.providerId)
+                      : undefined;
+                    const displayLoc = service.location || linkedProvider?.serviceArea;
+                    if (!displayLoc && !linkedProvider) return null;
+                    return (
+                      <>
+                        <span className="inline-flex items-center gap-1 font-semibold text-[#008AC4]">
+                          <MapPin className="h-3.5 w-3.5" />
+                          {linkedProvider ? `${linkedProvider.displayName} · ` : ""}
+                          {displayLoc}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                      </>
+                    );
+                  })()}
                   <span>Tarif dasar {formatIDR(service.price)} / {service.unit}</span>
                   <span aria-hidden="true">·</span>
                   <span>Estimasi standar {service.durationHours} {service.unit}</span>

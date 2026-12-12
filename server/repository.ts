@@ -17,7 +17,7 @@ import type {
   UserRole,
 } from "../src/types/marketplace.js";
 import { db, type SqlExecutor } from "./db.js";
-import { saveDataUrlToMediaFile } from "./mediaStore.js";
+import { listMediaFilesMetadata, saveDataUrlToMediaFile } from "./mediaStore.js";
 import { hashSecret, type SessionRecord, type StoreState, type StoredUser } from "./crypto.js";
 
 export interface AdminCredentialRecord {
@@ -527,6 +527,31 @@ class MarketplaceRepository {
     const userCount = Number(existingUsers[0]?.cnt ?? 0);
 
     if (catCount > 0 || userCount > 0) {
+      await this.syncLegacyBaselineData();
+      const info = db.getInfo();
+      const directExecutor: SqlExecutor = {
+        dialect: info.dialect,
+        query: (sql, params) => db.query(sql, params),
+        execute: (sql, params) => db.execute(sql, params),
+      };
+      await this.recordActivity(
+        {
+          actorUserId: "system",
+          actorRole: "system",
+          actorName: "Sistem HomeExa",
+          action: "SYSTEM_DB_READY",
+          entityType: "database",
+          entityId: info.dialect,
+          summary: `Server HomeExa terhubung ke ${info.mode}${info.sslEnabled ? " (SSL aktif)" : ""}.`,
+          metadata: {
+            dialect: info.dialect,
+            mode: info.mode,
+            externalConnected: info.externalConnected,
+            sslEnabled: info.sslEnabled,
+          },
+        },
+        directExecutor,
+      );
       return;
     }
 
@@ -947,6 +972,120 @@ class MarketplaceRepository {
         tx,
       );
     });
+  }
+
+  private async syncLegacyBaselineData(): Promise<void> {
+    const legacyReviewCounts = new Set([312, 248, 164, 195]);
+    const [serviceRows, providerRows, orderRows, galleryCountRows] = await Promise.all([
+      db.query<Record<string, unknown>>(`SELECT * FROM services`),
+      db.query<Record<string, unknown>>(`SELECT id, service_area FROM providers`),
+      db.query<Record<string, unknown>>(
+        `SELECT id, status, completion_proof_url, completion_note, completed_at, updated_at FROM orders WHERE id = $1`,
+        ["HX-2026-1041"],
+      ),
+      db.query<{ cnt: number | string }>(`SELECT COUNT(*) AS cnt FROM gallery_items`),
+    ]);
+
+    const providerAreaById = new Map<string, string>(
+      providerRows.map((p) => [String(p.id), String(p.service_area ?? "")]),
+    );
+    const configProductsById = new Map(APP_CONFIG.products.map((p) => [p.id, p]));
+
+    for (const row of serviceRows) {
+      const id = String(row.id);
+      const cfgProd = configProductsById.get(id);
+      if (!cfgProd) continue;
+
+      const currentReviewCount = Number(row.review_count ?? 0);
+      const currentProviderId = row.provider_id ? String(row.provider_id) : "";
+      const currentLocation = row.location ? String(row.location).trim() : "";
+
+      const nextReviewCount = legacyReviewCounts.has(currentReviewCount)
+        ? cfgProd.reviewCount
+        : currentReviewCount;
+      const nextProviderId = currentProviderId || cfgProd.providerId || null;
+      const nextLocation =
+        currentLocation ||
+        (nextProviderId ? providerAreaById.get(nextProviderId) : "") ||
+        cfgProd.location;
+
+      if (
+        nextReviewCount !== currentReviewCount ||
+        (nextProviderId ?? "") !== currentProviderId ||
+        nextLocation !== currentLocation
+      ) {
+        await db.execute(
+          `UPDATE services SET review_count = $1, provider_id = $2, location = $3 WHERE id = $4`,
+          [nextReviewCount, nextProviderId, nextLocation, id],
+        );
+      }
+    }
+
+    const seedOrder = orderRows[0];
+    if (
+      seedOrder &&
+      String(seedOrder.status) === "completed" &&
+      !seedOrder.completion_proof_url
+    ) {
+      const completedAt = String(
+        seedOrder.completed_at || seedOrder.updated_at || new Date().toISOString(),
+      );
+      await db.execute(
+        `UPDATE orders
+         SET completion_proof_url = $1, completion_note = $2, completed_at = $3
+         WHERE id = $4`,
+        [
+          "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
+          "Area ruang keluarga, kaca jendela, dan balkon selesai dibersihkan menyeluruh.",
+          completedAt,
+          "HX-2026-1041",
+        ],
+      );
+    }
+
+    const galleryCount = Number(galleryCountRows[0]?.cnt ?? 0);
+    if (galleryCount === 0) {
+      const now = new Date().toISOString();
+      const defaultGallery: GalleryDocumentationItem[] = [
+        {
+          id: "gal-doc-HX-2026-1041",
+          title: "Signature Home Cleaning · Regina Putri",
+          category: "Home Cleaning",
+          categoryId: "home-cleaning",
+          caption: "Area ruang keluarga, kaca jendela, dan balkon selesai dibersihkan menyeluruh.",
+          image: "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
+          providerName: "Regina Putri",
+          serviceName: "Signature Home Cleaning",
+          createdAt: now,
+          isWorkDocumentation: true,
+        },
+        ...APP_CONFIG.gallery.map((item) => ({
+          ...item,
+          isWorkDocumentation: false,
+          createdAt: now,
+        })),
+      ];
+      for (const gal of defaultGallery) {
+        await db.execute(
+          `INSERT INTO gallery_items (
+            id, title, category, category_id, caption, image, provider_name, service_name,
+            created_at, is_work_documentation
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            gal.id,
+            gal.title,
+            gal.category,
+            gal.categoryId ?? null,
+            gal.caption,
+            gal.image,
+            gal.providerName ?? null,
+            gal.serviceName ?? null,
+            gal.createdAt ?? now,
+            Boolean(gal.isWorkDocumentation),
+          ],
+        );
+      }
+    }
   }
 
   toPublicUser(user: StoredUser): PublicUser {
@@ -1816,31 +1955,51 @@ class MarketplaceRepository {
     action?: string;
     query?: string;
     limit?: number;
-  }): Promise<ActivityLogEntry[]> {
+    offset?: number;
+  }): Promise<{ logs: ActivityLogEntry[]; total: number; hasMore: boolean }> {
     await this.init();
-    const limit = Math.min(Math.max(Number(options?.limit ?? 150), 1), 500);
-    const rows = await db.query<Record<string, unknown>>(
-      `SELECT * FROM activity_logs ORDER BY created_at DESC LIMIT $1`,
-      [limit],
-    );
-    let logs = rows.map(mapActivityLogRow);
+    const limit = Math.min(Math.max(Number(options?.limit ?? 100), 1), 500);
+    const offset = Math.max(Number(options?.offset ?? 0), 0);
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
     if (options?.role && options.role !== "all") {
-      logs = logs.filter((l) => l.actorRole === options.role);
+      params.push(options.role.trim());
+      clauses.push(`actor_role = $${params.length}`);
     }
     if (options?.action && options.action !== "all") {
-      logs = logs.filter((l) => l.action === options.action);
+      params.push(options.action.trim());
+      clauses.push(`action = $${params.length}`);
     }
     if (options?.query && options.query.trim()) {
-      const q = options.query.trim().toLowerCase();
-      logs = logs.filter(
-        (l) =>
-          l.summary.toLowerCase().includes(q) ||
-          l.actorName.toLowerCase().includes(q) ||
-          l.entityId.toLowerCase().includes(q) ||
-          l.action.toLowerCase().includes(q),
+      const pattern = `%${options.query.trim()}%`;
+      params.push(pattern);
+      const pIdx = params.length;
+      clauses.push(
+        `(LOWER(summary) LIKE LOWER($${pIdx}) OR LOWER(actor_name) LIKE LOWER($${pIdx}) OR LOWER(entity_id) LIKE LOWER($${pIdx}) OR LOWER(action) LIKE LOWER($${pIdx}))`,
       );
     }
-    return logs;
+
+    const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const countRows = await db.query<{ cnt: number | string }>(
+      `SELECT COUNT(*) AS cnt FROM activity_logs ${whereClause}`,
+      params,
+    );
+    const total = Number(countRows[0]?.cnt ?? 0);
+
+    const limitParamIdx = params.length + 1;
+    const offsetParamIdx = params.length + 2;
+    const rows = await db.query<Record<string, unknown>>(
+      `SELECT * FROM activity_logs ${whereClause} ORDER BY created_at DESC LIMIT $${limitParamIdx} OFFSET $${offsetParamIdx}`,
+      [...params, limit, offset],
+    );
+    const logs = rows.map(mapActivityLogRow);
+    return {
+      logs,
+      total,
+      hasMore: offset + logs.length < total,
+    };
   }
 
   async getStorageSummary(): Promise<StorageSummary> {
@@ -1860,10 +2019,74 @@ class MarketplaceRepository {
       dialect: info.dialect,
       mode: info.mode,
       externalConnected: info.externalConnected,
+      sslEnabled: info.sslEnabled,
+      ...(info.lastConnectionError ? { lastConnectionError: info.lastConnectionError } : {}),
       totalFiles: Number(fileRows[0]?.cnt ?? 0),
       totalOriginalBytes: Number(fileRows[0]?.orig ?? 0),
       totalStoredBytes: Number(fileRows[0]?.stored ?? 0),
       totalActivityLogs: Number(logRows[0]?.cnt ?? 0),
+    };
+  }
+
+  async exportMarketplaceSnapshot(): Promise<Record<string, unknown>> {
+    await this.init();
+    const [
+      users,
+      adminProfile,
+      categories,
+      providers,
+      services,
+      orders,
+      notifications,
+      providerChats,
+      galleryItems,
+      mediaFiles,
+      activityResult,
+      storage,
+    ] = await Promise.all([
+      this.listUsers(),
+      this.getAdminProfile(),
+      this.listCategories(false),
+      this.listProviders(),
+      this.listServices(),
+      this.listOrders(),
+      db.query<Record<string, unknown>>(`SELECT * FROM notifications ORDER BY created_at DESC`),
+      this.listProviderChats(),
+      this.listGalleryItems(),
+      listMediaFilesMetadata(500, 0),
+      this.listActivityLogs({ limit: 500, offset: 0 }),
+      this.getStorageSummary(),
+    ]);
+
+    return {
+      exportedAt: new Date().toISOString(),
+      brand: APP_CONFIG.brandName,
+      storage,
+      counts: {
+        users: users.length,
+        categories: categories.length,
+        providers: providers.length,
+        services: services.length,
+        orders: orders.length,
+        notifications: notifications.length,
+        providerChats: providerChats.length,
+        galleryItems: galleryItems.length,
+        mediaFiles: mediaFiles.length,
+        activityLogs: activityResult.total,
+      },
+      data: {
+        users: users.map((u) => this.toPublicUser(u)),
+        adminProfile,
+        categories,
+        providers,
+        services,
+        orders,
+        notifications: notifications.map(mapNotificationRow),
+        providerChats,
+        galleryItems,
+        mediaFilesMetadata: mediaFiles,
+        activityLogs: activityResult.logs,
+      },
     };
   }
 }

@@ -1,18 +1,25 @@
 import {
+  Activity,
   BarChart3,
   CheckCircle2,
   ClipboardList,
   Database,
+  Download,
+  FileArchive,
   FileCheck2,
   FolderKanban,
+  HardDrive,
   History,
   Layers,
+  Lock,
   MapPin,
   MessageSquare,
   RefreshCw,
   Search,
+  Server,
   ShieldCheck,
   Star,
+  Unlock,
   Users,
   XCircle,
 } from "lucide-react";
@@ -22,13 +29,15 @@ import type {
   ActivityLogEntry,
   AdminReportSummary,
   BookingOrder,
+  DatabaseHealthCheckResult,
   MarketplaceService,
+  MediaFileMetadata,
   ProviderProfile,
   PublicUser,
   ServiceCategory,
   StorageSummary,
 } from "../types/marketplace";
-import { apiRequest } from "../utils/apiClient";
+import { apiRequest, getApiAuthToken } from "../utils/apiClient";
 import {
   filterProvidersByVerification,
   formatIDR,
@@ -72,12 +81,21 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
   const [newCatName, setNewCatName] = useState("");
   const [newCatSummary, setNewCatSummary] = useState("");
 
-  // Activity logs state
+  // Activity logs, media inventory & DB persistence diagnostics state
   const [activityLogs, setActivityLogs] = useState<ActivityLogEntry[]>([]);
+  const [activityLogsTotal, setActivityLogsTotal] = useState(0);
+  const [activityLogsHasMore, setActivityLogsHasMore] = useState(false);
   const [activityStorage, setActivityStorage] = useState<StorageSummary | null>(null);
+  const [mediaFiles, setMediaFiles] = useState<MediaFileMetadata[]>([]);
+  const [activitySubTab, setActivitySubTab] = useState<"logs" | "media">("logs");
   const [activityRoleFilter, setActivityRoleFilter] = useState<string>("all");
   const [activityQuery, setActivityQuery] = useState<string>("");
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [loadingMoreLogs, setLoadingMoreLogs] = useState(false);
+  const [dbHealth, setDbHealth] = useState<DatabaseHealthCheckResult | null>(null);
+  const [testingDb, setTestingDb] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [showEnvGuide, setShowEnvGuide] = useState(false);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -95,24 +113,99 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
     }
   }, []);
 
-  const loadActivityLogs = useCallback(async (roleFilter: string, query: string) => {
-    setLoadingLogs(true);
+  const loadActivityLogs = useCallback(
+    async (roleFilter: string, query: string, offset = 0, append = false) => {
+      if (append) {
+        setLoadingMoreLogs(true);
+      } else {
+        setLoadingLogs(true);
+      }
+      try {
+        const params = new URLSearchParams();
+        if (roleFilter !== "all") params.set("role", roleFilter);
+        if (query.trim()) params.set("q", query.trim());
+        params.set("limit", "80");
+        params.set("offset", String(offset));
+        const res = await apiRequest<{
+          logs: ActivityLogEntry[];
+          total: number;
+          hasMore: boolean;
+          storage: StorageSummary;
+          mediaFiles: MediaFileMetadata[];
+        }>(`/api/admin/activity-logs?${params.toString()}`);
+        setActivityLogs((prev) => (append ? [...prev, ...res.logs] : res.logs));
+        setActivityLogsTotal(res.total);
+        setActivityLogsHasMore(res.hasMore);
+        setActivityStorage(res.storage);
+        setMediaFiles(res.mediaFiles ?? []);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Gagal memuat log aktivitas.");
+      } finally {
+        setLoadingLogs(false);
+        setLoadingMoreLogs(false);
+      }
+    },
+    [],
+  );
+
+  const handleTestDatabase = async () => {
+    setTestingDb(true);
+    setError(null);
+    setStatusMsg(null);
     try {
-      const params = new URLSearchParams();
-      if (roleFilter !== "all") params.set("role", roleFilter);
-      if (query.trim()) params.set("q", query.trim());
-      params.set("limit", "150");
-      const res = await apiRequest<{ logs: ActivityLogEntry[]; storage: StorageSummary }>(
-        `/api/admin/activity-logs?${params.toString()}`,
+      const result = await apiRequest<DatabaseHealthCheckResult>("/api/admin/database/test", {
+        method: "POST",
+      });
+      setDbHealth(result);
+      setStatusMsg(
+        result.ok
+          ? `Koneksi ${result.mode} aktif dan responsif (${result.latencyMs} ms).`
+          : `Koneksi database bermasalah: ${result.error || "periksa konfigurasi server"}`,
       );
-      setActivityLogs(res.logs);
-      setActivityStorage(res.storage);
+      await loadActivityLogs(activityRoleFilter, activityQuery, 0, false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Gagal memuat log aktivitas.");
+      setError(err instanceof Error ? err.message : "Gagal menguji koneksi database.");
     } finally {
-      setLoadingLogs(false);
+      setTestingDb(false);
     }
-  }, []);
+  };
+
+  const handleExportBackup = async () => {
+    setExportingBackup(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const token = getApiAuthToken();
+      const headers: Record<string, string> = {};
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const response = await fetch("/api/admin/backup/export", {
+        method: "GET",
+        headers,
+        credentials: "include",
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || "Gagal mengunduh cadangan database.");
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `homeexa-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setStatusMsg("Snapshot cadangan database JSON berhasil diunduh.");
+      await loadActivityLogs(activityRoleFilter, activityQuery, 0, false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal mengekspor cadangan database.");
+    } finally {
+      setExportingBackup(false);
+    }
+  };
 
   useEffect(() => {
     void loadOverview();
@@ -120,7 +213,7 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
 
   useEffect(() => {
     if (menu === "aktivitas") {
-      void loadActivityLogs(activityRoleFilter, activityQuery);
+      void loadActivityLogs(activityRoleFilter, activityQuery, 0, false);
     }
   }, [menu, activityRoleFilter, activityQuery, loadActivityLogs]);
 
@@ -258,11 +351,11 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
             onClick={() => {
               void loadOverview();
               if (menu === "aktivitas") {
-                void loadActivityLogs(activityRoleFilter, activityQuery);
+                void loadActivityLogs(activityRoleFilter, activityQuery, 0, false);
               }
             }}
             disabled={loading || loadingLogs}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:border-[#00B4F0] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:border-[#00B4F0] disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading || loadingLogs ? "animate-spin" : ""}`} />
             Muat Ulang
@@ -806,7 +899,7 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
         </div>
       )}
 
-      {/* Menu 6: Log Aktivitas & Status Penyimpanan Permanen */}
+      {/* Menu 6: Log Aktivitas, Inventaris Media & Status Penyimpanan Permanen */}
       {menu === "aktivitas" && (
         <div className="mt-6 space-y-5">
           {activityStorage && (
@@ -817,130 +910,382 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
                   Mode Database Aktif
                 </span>
                 <p className="mt-1 text-sm font-bold text-slate-950">{activityStorage.mode}</p>
-                <p className="mt-0.5 text-[11px] text-slate-500">
-                  {activityStorage.externalConnected
-                    ? "Terhubung ke server database eksternal."
-                    : "Mode fallback lokal aktif (siap terhubung via DATABASE_URL)."}
+                <p className="mt-0.5 text-[11px] text-slate-600">
+                  {activityStorage.externalConnected ? (
+                    <span className="font-semibold text-emerald-700">
+                      Terhubung ke server eksternal
+                      {activityStorage.sslEnabled ? " · SSL Aktif" : " · Tanpa SSL"}
+                    </span>
+                  ) : (
+                    <span>Mode lokal aktif · Siap dihubungkan ke server eksternal</span>
+                  )}
                 </p>
+                {activityStorage.lastConnectionError && (
+                  <p className="mt-1 text-[11px] font-medium text-amber-700">
+                    {activityStorage.lastConnectionError}
+                  </p>
+                )}
               </div>
+
               <div className="rounded-2xl border border-slate-200 bg-white p-4">
-                <span className="text-xs font-semibold text-slate-500">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+                  <FileArchive className="h-3.5 w-3.5 text-[#008AC4]" />
                   File Terkompresi di Database
                 </span>
                 <p className="mt-1 text-lg font-extrabold text-slate-950 tabular-nums">
                   {activityStorage.totalFiles} file
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-                  {Math.round(activityStorage.totalStoredBytes / 1024)} KB tersimpan (dari{" "}
-                  {Math.round(activityStorage.totalOriginalBytes / 1024)} KB asli)
+                  {Math.round(activityStorage.totalStoredBytes / 1024)} KB tersimpan dari{" "}
+                  {Math.round(activityStorage.totalOriginalBytes / 1024)} KB asli
+                  {activityStorage.totalOriginalBytes > 0
+                    ? ` · Hemat ${Math.max(
+                        0,
+                        Math.round(
+                          (1 -
+                            activityStorage.totalStoredBytes /
+                              activityStorage.totalOriginalBytes) *
+                            100,
+                        ),
+                      )}%`
+                    : ""}
                 </p>
               </div>
+
               <div className="rounded-2xl border border-slate-200 bg-white p-4">
-                <span className="text-xs font-semibold text-slate-500">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+                  <HardDrive className="h-3.5 w-3.5 text-[#008AC4]" />
                   Total Riwayat Audit Log
                 </span>
                 <p className="mt-1 text-lg font-extrabold text-slate-950 tabular-nums">
                   {activityStorage.totalActivityLogs} aktivitas
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-500">
-                  Semua mutasi akun, transaksi, chat, &amp; file tercatat otomatis.
+                  Seluruh mutasi akun, transaksi, layanan, chat, &amp; file tercatat otomatis.
                 </p>
               </div>
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { id: "all", label: "Semua Peran" },
-                  { id: "customer", label: "Customer" },
-                  { id: "provider", label: "Penyedia Jasa" },
-                  { id: "admin", label: "Admin" },
-                  { id: "system", label: "Sistem" },
-                ] as const
-              ).map((opt) => (
+          {/* Server Eksternal Diagnostics & Backup Export */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-950">
+                  Koneksi Server Eksternal &amp; Cadangan Data
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  {dbHealth ? (
+                    <span className="tabular-nums">
+                      Pemeriksaan terakhir: {dbHealth.ok ? "Berhasil" : "Gagal"} ·{" "}
+                      {dbHealth.latencyMs} ms ·{" "}
+                      {new Date(dbHealth.checkedAt).toLocaleTimeString("id-ID")}
+                    </span>
+                  ) : (
+                    "Uji latensi koneksi database aktif atau unduh snapshot penuh dalam format JSON."
+                  )}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => setActivityRoleFilter(opt.id)}
-                  className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
-                    activityRoleFilter === opt.id
-                      ? "bg-[#00b4f0] text-[#020618]"
-                      : "border border-slate-200 bg-slate-50 text-slate-700 hover:border-[#00B4F0]"
-                  }`}
+                  disabled={testingDb}
+                  onClick={() => void handleTestDatabase()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:border-[#00B4F0] disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
-                  {opt.label}
+                  <Activity className={`h-3.5 w-3.5 text-[#008AC4] ${testingDb ? "animate-pulse" : ""}`} />
+                  <span>{testingDb ? "Menguji..." : "Uji Koneksi DB"}</span>
                 </button>
-              ))}
+                <button
+                  type="button"
+                  disabled={exportingBackup}
+                  onClick={() => void handleExportBackup()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#00B4F0] px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-[#38C9FF] disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{exportingBackup ? "Menyiapkan..." : "Unduh Cadangan JSON"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowEnvGuide((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-bold text-slate-700 hover:border-[#00B4F0] whitespace-nowrap shrink-0"
+                >
+                  <Server className="h-3.5 w-3.5 text-[#008AC4]" />
+                  <span>{showEnvGuide ? "Tutup Panduan" : "Panduan Server Eksternal"}</span>
+                </button>
+              </div>
             </div>
 
-            <div className="relative w-full sm:w-72">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              <input
-                type="search"
-                value={activityQuery}
-                onChange={(e) => setActivityQuery(e.target.value)}
-                placeholder="Cari aktor, ID pesanan, atau aksi..."
-                className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-3 pl-8 text-xs text-slate-900 focus:border-[#00B4F0] focus:outline-none"
-              />
-            </div>
+            {showEnvGuide && (
+              <div className="mt-4 border-t border-slate-100 pt-4 text-xs text-slate-700">
+                <p className="font-semibold text-slate-900">
+                  Cara Menghubungkan Database Eksternal di Server Anda Sendiri:
+                </p>
+                <p className="mt-1 leading-relaxed text-slate-600">
+                  Tambahkan variabel lingkungan di pengaturan Secrets/Environment server Anda. Saat
+                  aplikasi dijalankan ulang, HomeExa otomatis membuat tabel relasional dan
+                  memigrasi data awal ke PostgreSQL atau MySQL/MariaDB eksternal Anda:
+                </p>
+                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <p className="font-bold text-slate-900">Opsi 1 · Connection String Tunggal</p>
+                    <p className="mt-1 font-mono text-[11px] text-slate-700 break-all">
+                      DATABASE_URL=postgresql://user:password@host:5432/homeexa
+                    </p>
+                    <p className="mt-1 font-mono text-[11px] text-slate-700 break-all">
+                      atau mysql://user:password@host:3306/homeexa
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <p className="font-bold text-slate-900">Opsi 2 · Parameter Terpisah</p>
+                    <p className="mt-1 font-mono text-[11px] text-slate-700">
+                      DB_DIALECT (postgres / mysql) · DB_HOST · DB_PORT · DB_NAME · DB_USER ·
+                      DB_PASSWORD · DB_SSL=true
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
-          {loadingLogs && activityLogs.length === 0 ? (
-            <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
-              Memuat catatan aktivitas terbaru...
+          {/* Sub-Tab Switcher: Riwayat Aktivitas vs Inventaris File Media */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5">
+            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setActivitySubTab("logs")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  activitySubTab === "logs"
+                    ? "bg-white text-slate-950 shadow-2xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                Riwayat Aktivitas ({activityLogsTotal})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActivitySubTab("media")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  activitySubTab === "media"
+                    ? "bg-white text-slate-950 shadow-2xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                Inventaris File Media ({mediaFiles.length})
+              </button>
             </div>
-          ) : activityLogs.length === 0 ? (
+
+            {activitySubTab === "logs" && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: "all", label: "Semua Peran" },
+                      { id: "customer", label: "Customer" },
+                      { id: "provider", label: "Penyedia Jasa" },
+                      { id: "admin", label: "Admin" },
+                      { id: "system", label: "Sistem" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setActivityRoleFilter(opt.id)}
+                      className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                        activityRoleFilter === opt.id
+                          ? "bg-[#00b4f0] text-[#020618]"
+                          : "border border-slate-200 bg-slate-50 text-slate-700 hover:border-[#00B4F0]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-full sm:w-64">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="search"
+                    value={activityQuery}
+                    onChange={(e) => setActivityQuery(e.target.value)}
+                    placeholder="Cari aktor, ID pesanan, atau aksi..."
+                    className="w-full rounded-xl border border-slate-200 bg-white py-1.5 pr-3 pl-8 text-xs text-slate-900 focus:border-[#00B4F0] focus:outline-none"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {activitySubTab === "logs" ? (
+            loadingLogs && activityLogs.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+                Memuat catatan aktivitas terbaru...
+              </div>
+            ) : activityLogs.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+                Belum ada catatan aktivitas yang sesuai filter.
+              </div>
+            ) : (
+              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+                <ul className="divide-y divide-slate-100">
+                  {activityLogs.map((log) => (
+                    <li
+                      key={log.id}
+                      className="flex flex-col justify-between gap-2 px-5 py-3.5 text-xs sm:flex-row sm:items-center"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <span
+                            className={`font-bold uppercase ${
+                              log.actorRole === "admin"
+                                ? "text-sky-800"
+                                : log.actorRole === "provider"
+                                  ? "text-emerald-800"
+                                  : log.actorRole === "customer"
+                                    ? "text-amber-800"
+                                    : "text-slate-600"
+                            }`}
+                          >
+                            {log.actorRole}
+                          </span>
+                          <span aria-hidden="true" className="text-slate-300">
+                            ·
+                          </span>
+                          <span className="font-mono font-bold text-[#008AC4]">
+                            {log.action}
+                          </span>
+                          <span aria-hidden="true" className="text-slate-300">
+                            ·
+                          </span>
+                          <span className="font-semibold text-slate-900">{log.actorName}</span>
+                          <span aria-hidden="true" className="text-slate-300">
+                            ·
+                          </span>
+                          <span className="font-mono text-slate-500">
+                            {log.entityType}:{log.entityId}
+                          </span>
+                        </div>
+                        <p className="text-slate-700">{log.summary}</p>
+                      </div>
+                      <time className="shrink-0 text-[11px] font-medium text-slate-400 tabular-nums">
+                        {new Date(log.createdAt).toLocaleString("id-ID", {
+                          day: "2-digit",
+                          month: "short",
+                          year: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </time>
+                    </li>
+                  ))}
+                </ul>
+
+                {activityLogsHasMore && (
+                  <div className="border-t border-slate-100 bg-slate-50/60 px-5 py-3 text-center">
+                    <button
+                      type="button"
+                      disabled={loadingMoreLogs}
+                      onClick={() =>
+                        void loadActivityLogs(
+                          activityRoleFilter,
+                          activityQuery,
+                          activityLogs.length,
+                          true,
+                        )
+                      }
+                      className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-800 hover:border-[#00B4F0] disabled:opacity-60"
+                    >
+                      {loadingMoreLogs
+                        ? "Memuat..."
+                        : `Muat Lebih Banyak (${activityLogs.length} dari ${activityLogsTotal})`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )
+          ) : mediaFiles.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
-              Belum ada catatan aktivitas yang sesuai filter.
+              Belum ada file media yang diunggah ke database utama. Semua unggahan baru (avatar,
+              dokumen mitra, foto layanan, bukti kerja, dan ulasan) akan tersimpan terkompresi di
+              sini.
             </div>
           ) : (
-            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              <ul className="divide-y divide-slate-100">
-                {activityLogs.map((log) => (
-                  <li
-                    key={log.id}
-                    className="flex flex-col justify-between gap-2 px-5 py-3.5 text-xs sm:flex-row sm:items-center"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${
-                            log.actorRole === "admin"
-                              ? "bg-sky-100 text-sky-900"
-                              : log.actorRole === "provider"
-                                ? "bg-emerald-100 text-emerald-900"
-                                : log.actorRole === "customer"
-                                  ? "bg-amber-100 text-amber-900"
-                                  : "bg-slate-100 text-slate-700"
-                          }`}
-                        >
-                          {log.actorRole}
-                        </span>
-                        <span className="font-mono text-[11px] font-bold text-[#008AC4]">
-                          {log.action}
-                        </span>
-                        <span className="font-semibold text-slate-900">{log.actorName}</span>
-                        <span className="text-slate-400">·</span>
-                        <span className="font-mono text-[11px] text-slate-500">
-                          {log.entityType}:{log.entityId}
-                        </span>
-                      </div>
-                      <p className="text-slate-700">{log.summary}</p>
-                    </div>
-                    <time className="shrink-0 text-[11px] font-medium text-slate-400 tabular-nums">
-                      {new Date(log.createdAt).toLocaleString("id-ID", {
-                        day: "2-digit",
-                        month: "short",
-                        year: "numeric",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })}
-                    </time>
-                  </li>
-                ))}
-              </ul>
+            <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+              <table className="min-w-full divide-y divide-slate-200 text-xs">
+                <thead className="bg-slate-50 text-left font-bold text-slate-700">
+                  <tr>
+                    <th className="px-4 py-3">Nama File</th>
+                    <th className="px-4 py-3">Kategori Upload</th>
+                    <th className="px-4 py-3">Akses</th>
+                    <th className="px-4 py-3 text-right">Asli</th>
+                    <th className="px-4 py-3 text-right">Terkompresi</th>
+                    <th className="px-4 py-3 text-right">Diunggah</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {mediaFiles.map((file) => {
+                    const purposeLabels: Record<MediaFileMetadata["purpose"], string> = {
+                      avatar: "Foto Profil",
+                      provider_document: "Dokumen Verifikasi",
+                      service_image: "Foto Layanan",
+                      completion_proof: "Bukti Kerja",
+                      review_photo: "Foto Ulasan",
+                      gallery: "Galeri",
+                    };
+                    const savedPct =
+                      file.originalBytes > 0
+                        ? Math.max(
+                            0,
+                            Math.round((1 - file.storedBytes / file.originalBytes) * 100),
+                          )
+                        : 0;
+                    return (
+                      <tr key={file.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3">
+                          <p className="font-semibold text-slate-900">{file.originalName}</p>
+                          <p className="font-mono text-[11px] text-slate-500">
+                            {file.id} · {file.mimeType}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3 font-medium text-slate-800">
+                          {purposeLabels[file.purpose] ?? file.purpose}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-flex items-center gap-1 font-semibold ${
+                              file.accessScope === "restricted"
+                                ? "text-amber-800"
+                                : "text-emerald-700"
+                            }`}
+                          >
+                            {file.accessScope === "restricted" ? (
+                              <Lock className="h-3 w-3" />
+                            ) : (
+                              <Unlock className="h-3 w-3" />
+                            )}
+                            {file.accessScope === "restricted" ? "Terbatas" : "Publik"}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right text-slate-600 tabular-nums">
+                          {Math.max(1, Math.round(file.originalBytes / 1024))} KB
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-slate-900 tabular-nums">
+                          {Math.max(1, Math.round(file.storedBytes / 1024))} KB ({savedPct}% hemat)
+                        </td>
+                        <td className="px-4 py-3 text-right text-slate-500 tabular-nums">
+                          {new Date(file.createdAt).toLocaleString("id-ID", {
+                            day: "2-digit",
+                            month: "short",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </div>

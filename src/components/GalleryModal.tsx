@@ -24,6 +24,7 @@ export function GalleryModal({
 
   useEffect(() => {
     if (isOpen) {
+      setSelectedFilter("all");
       setFocusedItemId(initialItemId ?? null);
     }
   }, [isOpen, initialItemId]);

@@ -360,7 +360,7 @@ export default function App() {
         </div>
       )}
       {/* Top Bar Contract: 3 clean zones (Brand wordmark — 4 concise links — 1 primary action) */}
-      <header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/95 backdrop-blur-md">
+      <header className="sticky top-0 z-40 border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3.5 sm:px-6 lg:px-8">
           <a
             href="#top"
@@ -392,6 +392,7 @@ export default function App() {
             onOpenCustomerOrders={() => {
               setActiveSideNavKey("customer_orders");
               setActiveView("customer_orders");
+              void loadCustomerOrders(authToken);
             }}
             onOpenProviderWorkspace={() => {
               setActiveSideNavKey("provider_workspace");
@@ -889,7 +890,10 @@ export default function App() {
                       />
                     </div>
                     <figcaption className="p-4">
-                      <span className="text-[11px] font-bold text-[#008AC4]">{item.category}</span>
+                      <span className="text-[11px] font-bold text-[#008AC4]">
+                        {item.category}
+                        {item.isWorkDocumentation ? " · Dokumentasi Selesai" : ""}
+                      </span>
                       <h3 className="mt-1 text-sm font-bold text-slate-950">{item.title}</h3>
                       <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-600">
                         {item.caption}
@@ -1087,6 +1091,7 @@ export default function App() {
                   setIsAuthOpen(true);
                 } else if (currentUser.role === "customer") {
                   setActiveView("customer_orders");
+                  void loadCustomerOrders(authToken);
                 } else if (currentUser.role === "provider") {
                   setActiveView("provider_workspace");
                 } else {

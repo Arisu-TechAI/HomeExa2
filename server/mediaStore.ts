@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import zlib from "zlib";
+import type { MediaFileMetadata } from "../src/types/marketplace.js";
 import { db, type SqlExecutor } from "./db.js";
 
 export type MediaPurpose =
@@ -144,3 +145,32 @@ export async function getMediaFileById(id: string): Promise<StoredMediaRecord | 
     createdAt: row.created_at,
   };
 }
+
+export async function listMediaFilesMetadata(
+  limit = 100,
+  offset = 0,
+): Promise<MediaFileMetadata[]> {
+  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  const safeOffset = Math.max(Number(offset) || 0, 0);
+  const rows = await db.query<Omit<MediaRow, "content_base64">>(
+    `SELECT id, owner_user_id, purpose, access_scope, original_name, mime_type,
+            original_bytes, stored_bytes, compression, created_at
+     FROM media_files
+     ORDER BY created_at DESC
+     LIMIT $1 OFFSET $2`,
+    [safeLimit, safeOffset],
+  );
+  return rows.map((row) => ({
+    id: String(row.id),
+    ownerUserId: String(row.owner_user_id),
+    purpose: row.purpose,
+    accessScope: row.access_scope,
+    originalName: String(row.original_name),
+    mimeType: String(row.mime_type),
+    originalBytes: Number(row.original_bytes),
+    storedBytes: Number(row.stored_bytes),
+    compression: String(row.compression),
+    createdAt: String(row.created_at),
+  }));
+}
+

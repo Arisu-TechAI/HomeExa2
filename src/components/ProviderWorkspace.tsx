@@ -1318,6 +1318,40 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
                     </div>
                   </div>
                 )}
+
+                {inspectedOrder.status === "accepted" && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      disabled={busyOrderId === inspectedOrder.id}
+                      onClick={() => void handleOrderAction(inspectedOrder.id, "in_progress")}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#00B4F0] px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-[#38C9FF] disabled:opacity-60"
+                    >
+                      <Wrench className="h-3.5 w-3.5" />
+                      <span>Laporkan Progress: Sedang Dikerjakan</span>
+                    </button>
+                  </div>
+                )}
+
+                {inspectedOrder.status === "in_progress" && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      disabled={busyOrderId === inspectedOrder.id}
+                      onClick={() => {
+                        const target = inspectedOrder;
+                        setInspectedOrder(null);
+                        setCompletionProofUrl("");
+                        setCompletionNote("");
+                        setCompletingOrder(target);
+                      }}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+                    >
+                      <Camera className="h-4 w-4" />
+                      <span>Selesaikan &amp; Unggah Bukti Kerja</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </motion.div>
           </motion.div>

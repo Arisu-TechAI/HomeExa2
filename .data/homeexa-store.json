@@ -169,12 +169,14 @@
     {
       "id": "srv-home-cleaning",
       "categoryId": "home-cleaning",
+      "providerId": "prov-regina",
+      "location": "Samarinda Seberang",
       "name": "Signature Home Cleaning",
       "price": 120000,
       "unit": "jam",
       "durationHours": 2,
       "rating": 4.9,
-      "reviewCount": 312,
+      "reviewCount": 18,
       "description": "Pembersihan menyeluruh ruang keluarga, kamar tidur, kaca jendela, dan sanitasi permukaan sentuh dengan peralatan ramah lingkungan.",
       "image": "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
       "addOns": [
@@ -199,12 +201,14 @@
     {
       "id": "srv-ac-maintenance",
       "categoryId": "ac-maintenance",
+      "providerId": "prov-bagas",
+      "location": "Jabodetabek",
       "name": "Precision AC Maintenance",
       "price": 145000,
       "unit": "unit",
       "durationHours": 1,
       "rating": 4.8,
-      "reviewCount": 248,
+      "reviewCount": 15,
       "description": "Pencucian unit indoor dan outdoor bertekanan terukur, pengecekan tekanan refrigeran, dan sterilisasi filter udara.",
       "image": "/assets/aistudio/gambar_2_8c3bc53d.jpeg",
       "addOns": [
@@ -224,12 +228,14 @@
     {
       "id": "srv-balcony-care",
       "categoryId": "balcony-garden",
+      "providerId": "prov-hendra",
+      "location": "Jakarta Barat & Tangerang Selatan",
       "name": "Balcony & Glass Detailing",
       "price": 135000,
       "unit": "jam",
       "durationHours": 2,
       "rating": 4.9,
-      "reviewCount": 164,
+      "reviewCount": 12,
       "description": "Pembersihan kaca geser, lantai dek kayu atau keramik balkon, serta perapian area tanaman hias agar kembali asri.",
       "image": "/assets/aistudio/gambar_6_ed9639c9.jpeg",
       "addOns": [
@@ -249,12 +255,14 @@
     {
       "id": "srv-ironing-folding",
       "categoryId": "ironing-laundry",
+      "providerId": "prov-tanya",
+      "location": "Jakarta Pusat & Selatan",
       "name": "Executive Ironing & Folding",
       "price": 110000,
       "unit": "jam",
       "durationHours": 2,
       "rating": 4.8,
-      "reviewCount": 195,
+      "reviewCount": 14,
       "description": "Layanan setrika uap di rumah untuk kemeja kerja, linen, dan pakaian keluarga dengan teknik pelipatan standar hotel.",
       "image": "/assets/aistudio/gambar_3_e825938a.jpeg",
       "addOns": [
@@ -358,6 +366,9 @@
       "totalAmount": 320250,
       "paymentMethod": "QRIS Instan",
       "status": "completed",
+      "completionProofUrl": "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
+      "completionNote": "Area ruang keluarga, kaca jendela, dan balkon selesai dibersihkan menyeluruh.",
+      "completedAt": "2026-12-12T03:03:24.265Z",
       "ratingGiven": 5,
       "reviewComment": "Pengerjaan sangat rapi, bersih menyeluruh, dan datang tepat waktu.",
       "createdAt": "2026-12-12T03:03:24.265Z",
@@ -388,6 +399,52 @@
       "status": "waiting_provider",
       "createdAt": "2026-12-12T03:03:24.265Z",
       "updatedAt": "2026-12-12T03:03:24.265Z"
+    }
+  ],
+  "galleryItems": [
+    {
+      "id": "gal-doc-HX-2026-1041",
+      "title": "Signature Home Cleaning · Regina Putri",
+      "category": "Home Cleaning",
+      "categoryId": "home-cleaning",
+      "caption": "Area ruang keluarga, kaca jendela, dan balkon selesai dibersihkan menyeluruh.",
+      "image": "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
+      "providerName": "Regina Putri",
+      "serviceName": "Signature Home Cleaning",
+      "createdAt": "2026-12-12T03:03:24.265Z",
+      "isWorkDocumentation": true
+    },
+    {
+      "id": "gal-1",
+      "title": "Living Space Sanitization",
+      "category": "Home Cleaning",
+      "caption": "Pembersihan detail meja kayu, sofa, dan jendela panoramik dengan standar higienis tinggi.",
+      "image": "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
+      "isWorkDocumentation": false
+    },
+    {
+      "id": "gal-2",
+      "title": "Climate System Calibration",
+      "category": "Service & Maintenance",
+      "caption": "Teknisi bersertifikat memeriksa suhu keluaran dan kebersihan evaporator AC hunian modern.",
+      "image": "/assets/aistudio/gambar_2_8c3bc53d.jpeg",
+      "isWorkDocumentation": false
+    },
+    {
+      "id": "gal-3",
+      "title": "Terrace & Glass Restoration",
+      "category": "Teras & Luar Ruangan",
+      "caption": "Area balkon bebas debu dengan kaca geser jernih dan tata tanaman yang tertata rapi.",
+      "image": "/assets/aistudio/gambar_6_ed9639c9.jpeg",
+      "isWorkDocumentation": false
+    },
+    {
+      "id": "gal-4",
+      "title": "Garment Steam & Fold",
+      "category": "Laundry",
+      "caption": "Pakaian kerja dan handuk keluarga tersusun rapi menggunakan teknik setrika uap aman serat.",
+      "image": "/assets/aistudio/gambar_3_e825938a.jpeg",
+      "isWorkDocumentation": false
     }
   ],
   "notifications": [

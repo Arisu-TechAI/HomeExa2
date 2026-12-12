@@ -9,7 +9,11 @@ import { fileURLToPath } from "url";
 import { APP_CONFIG } from "./appConfig.js";
 import { hashSecret, verifySecret } from "./server/crypto.js";
 import { db } from "./server/db.js";
-import { getMediaFileById, saveDataUrlToMediaFile } from "./server/mediaStore.js";
+import {
+  getMediaFileById,
+  listMediaFilesMetadata,
+  saveDataUrlToMediaFile,
+} from "./server/mediaStore.js";
 import { repo } from "./server/repository.js";
 import type {
   BookingOrder,
@@ -349,6 +353,29 @@ async function startServer() {
       const userId = `usr-${crypto.randomUUID().slice(0, 8)}`;
       const now = new Date().toISOString();
 
+      let storedDocumentUrl: string | undefined;
+      if (role === "provider") {
+        const safePreview = sanitizeDocumentPreview(documentPreview);
+        storedDocumentUrl = safePreview;
+        if (safePreview && safePreview.startsWith("data:")) {
+          const savedFile = await saveDataUrlToMediaFile({
+            dataUrl: safePreview,
+            ownerUserId: userId,
+            purpose: "provider_document",
+            accessScope: "restricted",
+            originalName: String(documentName).trim(),
+          });
+          if (!savedFile) {
+            res.status(400).json({
+              error:
+                "Dokumen verifikasi gagal dikompresi. Pastikan format PNG/JPG/WEBP/PDF maksimal 3 MB.",
+            });
+            return;
+          }
+          storedDocumentUrl = savedFile.url;
+        }
+      }
+
       const newUser = {
         id: userId,
         username: cleanUsername || undefined,
@@ -366,20 +393,6 @@ async function startServer() {
 
       let providerProfile: ProviderProfile | undefined;
       if (role === "provider") {
-        const safePreview = sanitizeDocumentPreview(documentPreview);
-        let storedDocumentUrl = safePreview;
-        if (safePreview && safePreview.startsWith("data:")) {
-          const savedFile = await saveDataUrlToMediaFile({
-            dataUrl: safePreview,
-            ownerUserId: userId,
-            purpose: "provider_document",
-            accessScope: "restricted",
-            originalName: String(documentName).trim(),
-          });
-          if (savedFile) {
-            storedDocumentUrl = savedFile.url;
-          }
-        }
 
         providerProfile = {
           id: `prov-${crypto.randomUUID().slice(0, 8)}`,
@@ -796,7 +809,13 @@ async function startServer() {
             accessScope: "public",
             originalName: `avatar-${ctx.user.id}`,
           });
-          resolvedAvatarUrl = savedAvatar?.url ?? trimmedAvatar;
+          if (!savedAvatar) {
+            res.status(400).json({
+              error: "Foto profil gagal diproses. Gunakan PNG/JPG/WEBP/GIF maksimal 3 MB.",
+            });
+            return;
+          }
+          resolvedAvatarUrl = savedAvatar.url;
         } else {
           resolvedAvatarUrl = trimmedAvatar || undefined;
         }
@@ -1160,7 +1179,13 @@ async function startServer() {
             accessScope: "restricted",
             originalName: provider.documentName,
           });
-          provider.documentPreview = savedFile?.url ?? safeRevisionPreview;
+          if (!savedFile) {
+            res.status(400).json({
+              error: "Dokumen revisi gagal diproses. Gunakan gambar atau PDF maksimal 3 MB.",
+            });
+            return;
+          }
+          provider.documentPreview = savedFile.url;
         } else {
           provider.documentPreview = safeRevisionPreview;
         }
@@ -1526,7 +1551,13 @@ async function startServer() {
           accessScope: "public",
           originalName: `review-${order.id}.jpg`,
         });
-        safePhotoUrl = saved?.url ?? sanitized;
+        if (!saved) {
+          res.status(400).json({
+            error: "Foto ulasan gagal disimpan. Pastikan ukuran gambar maksimal 3 MB.",
+          });
+          return;
+        }
+        safePhotoUrl = saved.url;
       }
 
       order.ratingGiven = numRating;
@@ -1712,7 +1743,13 @@ async function startServer() {
           accessScope: "public",
           originalName: `service-${String(name).trim().slice(0, 40)}.jpg`,
         });
-        resolvedImage = savedImg?.url ?? customImage;
+        if (!savedImg) {
+          res.status(400).json({
+            error: "Foto layanan gagal disimpan. Gunakan gambar PNG/JPG/WEBP maksimal 3 MB.",
+          });
+          return;
+        }
+        resolvedImage = savedImg.url;
       }
 
       const resolvedLocation = String(location || provider.serviceArea || "").trim();
@@ -1772,7 +1809,7 @@ async function startServer() {
         res.status(403).json({ error: "Anda tidak berhak mengubah layanan penyedia lain." });
         return;
       }
-      const { active, price, name, description, categoryId, location, unit, durationHours } =
+      const { active, price, name, description, categoryId, location, unit, durationHours, image } =
         req.body ?? {};
       if (typeof active === "boolean") service.active = active;
       if (price !== undefined) service.price = Math.max(25000, Number(price));
@@ -1784,6 +1821,27 @@ async function startServer() {
       }
       if (unit) service.unit = String(unit).trim();
       if (durationHours !== undefined) service.durationHours = Math.max(1, Number(durationHours));
+      if (typeof image === "string" && image.trim().length > 0) {
+        const customImage = sanitizeImageDataUrl(image);
+        if (customImage) {
+          const savedImg = await saveDataUrlToMediaFile({
+            dataUrl: customImage,
+            ownerUserId: ctx.user.id,
+            purpose: "service_image",
+            accessScope: "public",
+            originalName: `service-${service.id}.jpg`,
+          });
+          if (!savedImg) {
+            res.status(400).json({
+              error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 3 MB.",
+            });
+            return;
+          }
+          service.image = savedImg.url;
+        } else if (image.trim().startsWith("/")) {
+          service.image = image.trim();
+        }
+      }
 
       await repo.updateService(service);
       await repo.recordActivity({
@@ -1885,7 +1943,13 @@ async function startServer() {
           accessScope: "public",
           originalName: `proof-${order.id}.jpg`,
         });
-        storedProofUrl = savedProof?.url ?? safeCompletionProof;
+        if (!savedProof) {
+          res.status(400).json({
+            error: "Foto bukti kerja gagal disimpan ke database. Pastikan ukuran gambar maksimal 3 MB.",
+          });
+          return;
+        }
+        storedProofUrl = savedProof.url;
       }
 
       const now = new Date().toISOString();
@@ -2003,7 +2067,7 @@ async function startServer() {
     }),
   );
 
-  // Admin Activity Logs & Storage Health
+  // Admin Activity Logs, Media Inventory, DB Diagnostics & Backup Export
   app.get(
     "/api/admin/activity-logs",
     asyncHandler(async (req, res) => {
@@ -2012,16 +2076,83 @@ async function startServer() {
         res.status(403).json({ error: "Akses khusus Admin HomeExa." });
         return;
       }
-      const [logs, storage] = await Promise.all([
+      const [activityResult, storage, mediaFiles] = await Promise.all([
         repo.listActivityLogs({
           role: typeof req.query.role === "string" ? req.query.role : undefined,
           action: typeof req.query.action === "string" ? req.query.action : undefined,
           query: typeof req.query.q === "string" ? req.query.q : undefined,
-          limit: typeof req.query.limit === "string" ? Number(req.query.limit) : 150,
+          limit: typeof req.query.limit === "string" ? Number(req.query.limit) : 80,
+          offset: typeof req.query.offset === "string" ? Number(req.query.offset) : 0,
         }),
         repo.getStorageSummary(),
+        listMediaFilesMetadata(150, 0),
       ]);
-      res.json({ logs, storage });
+      res.json({
+        logs: activityResult.logs,
+        total: activityResult.total,
+        hasMore: activityResult.hasMore,
+        storage,
+        mediaFiles,
+      });
+    }),
+  );
+
+  app.post(
+    "/api/admin/database/test",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin HomeExa." });
+        return;
+      }
+      const result = await db.ping();
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_DB_TEST",
+        entityType: "database",
+        entityId: result.dialect,
+        summary: result.ok
+          ? `${ctx.user.name} menguji koneksi ${result.mode} (${result.latencyMs} ms).`
+          : `${ctx.user.name} menguji koneksi database dan menemukan kendala.`,
+        metadata: {
+          ok: result.ok,
+          externalConnected: result.externalConnected,
+          sslEnabled: result.sslEnabled,
+          latencyMs: result.latencyMs,
+        },
+      });
+      res.json(result);
+    }),
+  );
+
+  app.get(
+    "/api/admin/backup/export",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin HomeExa." });
+        return;
+      }
+      const snapshot = await repo.exportMarketplaceSnapshot();
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_BACKUP_EXPORT",
+        entityType: "database",
+        entityId: "snapshot",
+        summary: `${ctx.user.name} mengunduh cadangan snapshot database HomeExa.`,
+        metadata: snapshot.counts as Record<string, unknown>,
+      });
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="homeexa-backup-${dateStamp}.json"`,
+      );
+      res.send(JSON.stringify(snapshot, null, 2));
     }),
   );
 

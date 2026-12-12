@@ -16,6 +16,13 @@ export interface DatabaseConnectionInfo {
   dialect: SqlDialect;
   mode: string;
   externalConnected: boolean;
+  sslEnabled: boolean;
+  lastConnectionError?: string;
+}
+
+function sanitizeConnectionError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "Kesalahan koneksi database");
+  return raw.replace(/(postgres(?:ql)?|mysql2?):\/\/[^@\s]+@/gi, "$1://***@");
 }
 
 /**
@@ -67,6 +74,8 @@ class DatabaseManager {
   private dialect: SqlDialect = "postgres";
   private mode = "PostgreSQL Lokal (PGlite)";
   private externalConnected = false;
+  private sslEnabled = false;
+  private lastConnectionError: string | undefined = undefined;
 
   private pgPool: Pool | null = null;
   private mysqlPool: mysql.Pool | null = null;
@@ -78,6 +87,8 @@ class DatabaseManager {
       dialect: this.dialect,
       mode: this.mode,
       externalConnected: this.externalConnected,
+      sslEnabled: this.sslEnabled,
+      ...(this.lastConnectionError ? { lastConnectionError: this.lastConnectionError } : {}),
     };
   }
 
@@ -85,6 +96,44 @@ class DatabaseManager {
     if (this.initPromise) return this.initPromise;
     this.initPromise = this.connectAndEnsureSchema();
     return this.initPromise;
+  }
+
+  async ping(): Promise<{
+    ok: boolean;
+    dialect: SqlDialect;
+    mode: string;
+    externalConnected: boolean;
+    sslEnabled: boolean;
+    latencyMs: number;
+    checkedAt: string;
+    error?: string;
+  }> {
+    const start = Date.now();
+    const checkedAt = new Date().toISOString();
+    try {
+      await this.init();
+      await this.query("SELECT 1 AS ok");
+      return {
+        ok: true,
+        dialect: this.dialect,
+        mode: this.mode,
+        externalConnected: this.externalConnected,
+        sslEnabled: this.sslEnabled,
+        latencyMs: Math.max(1, Date.now() - start),
+        checkedAt,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        dialect: this.dialect,
+        mode: this.mode,
+        externalConnected: this.externalConnected,
+        sslEnabled: this.sslEnabled,
+        latencyMs: Math.max(1, Date.now() - start),
+        checkedAt,
+        error: sanitizeConnectionError(err),
+      };
+    }
   }
 
   private resolveExternalConfig(): {
@@ -121,6 +170,8 @@ class DatabaseManager {
             database: dbName,
             waitForConnections: true,
             connectionLimit: 10,
+            enableKeepAlive: true,
+            keepAliveInitialDelay: 10000,
             ssl: process.env.DB_SSL === "true" ? { rejectUnauthorized: false } : undefined,
           },
         };
@@ -136,6 +187,7 @@ class DatabaseManager {
 
   private async connectAndEnsureSchema(): Promise<void> {
     const cfg = this.resolveExternalConfig();
+    this.lastConnectionError = undefined;
 
     if (cfg.type === "postgres" && cfg.url) {
       try {
@@ -147,86 +199,143 @@ class DatabaseManager {
           connectionString: cfg.url,
           ssl: useSsl ? { rejectUnauthorized: false } : undefined,
           connectionTimeoutMillis: 8000,
+          idleTimeoutMillis: 30000,
+          keepAlive: true,
+          keepAliveInitialDelayMillis: 10000,
           max: 10,
         });
         await pool.query("SELECT 1");
         this.pgPool = pool;
         this.dialect = "postgres";
         this.externalConnected = true;
+        this.sslEnabled = useSsl;
         this.mode = "PostgreSQL Eksternal";
         await this.ensureSchema();
         console.log("[HomeExa DB] Connected to external PostgreSQL database.");
         return;
       } catch (err) {
+        const safeErr = sanitizeConnectionError(err);
+        this.lastConnectionError = `PostgreSQL eksternal gagal terhubung (${safeErr})`;
         console.warn(
           "[HomeExa DB] External PostgreSQL connection failed, falling back to local PGlite:",
-          err instanceof Error ? err.message : err,
+          safeErr,
         );
       }
     } else if (cfg.type === "mysql") {
       try {
+        const useSsl =
+          process.env.DB_SSL === "true" ||
+          Boolean(cfg.url && (cfg.url.includes("ssl=true") || cfg.url.includes("sslmode=require")));
         const pool = cfg.url
           ? mysql.createPool({
               uri: cfg.url,
               waitForConnections: true,
               connectionLimit: 10,
               connectTimeout: 8000,
+              enableKeepAlive: true,
+              keepAliveInitialDelay: 10000,
+              ssl: useSsl ? { rejectUnauthorized: false } : undefined,
             })
           : mysql.createPool(cfg.mysqlConfig!);
         await pool.query("SELECT 1");
         this.mysqlPool = pool;
         this.dialect = "mysql";
         this.externalConnected = true;
+        this.sslEnabled = useSsl;
         this.mode = "MySQL / MariaDB Eksternal";
         await this.ensureSchema();
         console.log("[HomeExa DB] Connected to external MySQL/MariaDB database.");
         return;
       } catch (err) {
+        const safeErr = sanitizeConnectionError(err);
+        this.lastConnectionError = `MySQL eksternal gagal terhubung (${safeErr})`;
         console.warn(
           "[HomeExa DB] External MySQL connection failed, falling back to local PGlite:",
-          err instanceof Error ? err.message : err,
+          safeErr,
         );
       }
     }
 
     // Fallback: embedded PostgreSQL persisted in .data/pgdata
     const pgDir = path.resolve(process.cwd(), ".data", "pgdata");
-    if (!fs.existsSync(pgDir)) {
-      fs.mkdirSync(pgDir, { recursive: true });
-    }
+    const tryInitPglite = async (targetDir?: string): Promise<PGlite> => {
+      const instance = targetDir ? new PGlite(targetDir) : new PGlite();
+      await instance.waitReady;
+      return instance;
+    };
+
     try {
-      this.pglite = new PGlite(pgDir);
-      await this.pglite.waitReady;
+      if (!fs.existsSync(pgDir)) {
+        fs.mkdirSync(pgDir, { recursive: true });
+      }
+      this.pglite = await tryInitPglite(pgDir);
+      this.dialect = "postgres";
+      this.externalConnected = false;
+      this.sslEnabled = false;
+      this.mode = "PostgreSQL Lokal (.data/pgdata)";
+      await this.ensureSchema();
+      console.log("[HomeExa DB] Using local persistent PostgreSQL (.data/pgdata).");
+      return;
     } catch (pgErr) {
       const pidFile = path.join(pgDir, "postmaster.pid");
       if (fs.existsSync(pidFile)) {
         console.warn("[HomeExa DB] Removing stale postmaster.pid and retrying PGlite startup...");
         try {
           fs.unlinkSync(pidFile);
+          this.pglite = await tryInitPglite(pgDir);
+          this.dialect = "postgres";
+          this.externalConnected = false;
+          this.sslEnabled = false;
+          this.mode = "PostgreSQL Lokal (.data/pgdata)";
+          await this.ensureSchema();
+          console.log("[HomeExa DB] Recovered local persistent PostgreSQL (.data/pgdata).");
+          return;
         } catch {
-          // ignore unlink error and let retry report root cause if it persists
+          // Fall through to pgdata reset
         }
-        this.pglite = new PGlite(pgDir);
-        await this.pglite.waitReady;
-      } else {
-        throw pgErr;
+      }
+
+      console.warn(
+        "[HomeExa DB] Local .data/pgdata failed to initialize, resetting directory and re-seeding:",
+        pgErr instanceof Error ? pgErr.message : pgErr,
+      );
+      try {
+        fs.rmSync(pgDir, { recursive: true, force: true });
+        fs.mkdirSync(pgDir, { recursive: true });
+        this.pglite = await tryInitPglite(pgDir);
+        this.dialect = "postgres";
+        this.externalConnected = false;
+        this.sslEnabled = false;
+        this.mode = "PostgreSQL Lokal (.data/pgdata)";
+        await this.ensureSchema();
+        console.log("[HomeExa DB] Rebuilt clean local PostgreSQL (.data/pgdata).");
+        return;
+      } catch (resetErr) {
+        console.warn(
+          "[HomeExa DB] Disk-backed PGlite failed after reset, falling back to in-memory PGlite:",
+          resetErr instanceof Error ? resetErr.message : resetErr,
+        );
       }
     }
+
+    this.pglite = await tryInitPglite();
     this.dialect = "postgres";
     this.externalConnected = false;
-    this.mode = "PostgreSQL Lokal (.data/pgdata)";
+    this.sslEnabled = false;
+    this.mode = "PostgreSQL In-Memory (PGlite)";
     await this.ensureSchema();
-    console.log("[HomeExa DB] Using local persistent PostgreSQL (.data/pgdata).");
+    console.log("[HomeExa DB] Using in-memory PGlite fallback.");
   }
 
   async close(): Promise<void> {
     if (this.pglite) {
+      const instance = this.pglite;
+      this.pglite = null;
       try {
-        await this.pglite.close();
+        await instance.close();
       } catch (err) {
         console.warn("[HomeExa DB] Error closing PGlite:", err);
       }
-      this.pglite = null;
     }
     if (this.pgPool) {
       try {

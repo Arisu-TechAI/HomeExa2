@@ -191,9 +191,41 @@ export interface StorageSummary {
   dialect: "postgres" | "mysql";
   mode: string;
   externalConnected: boolean;
+  sslEnabled?: boolean;
+  lastConnectionError?: string;
   totalFiles: number;
   totalOriginalBytes: number;
   totalStoredBytes: number;
   totalActivityLogs: number;
+}
+
+export interface MediaFileMetadata {
+  id: string;
+  ownerUserId: string;
+  purpose:
+    | "avatar"
+    | "provider_document"
+    | "service_image"
+    | "completion_proof"
+    | "review_photo"
+    | "gallery";
+  accessScope: "public" | "restricted";
+  originalName: string;
+  mimeType: string;
+  originalBytes: number;
+  storedBytes: number;
+  compression: string;
+  createdAt: string;
+}
+
+export interface DatabaseHealthCheckResult {
+  ok: boolean;
+  dialect: "postgres" | "mysql";
+  mode: string;
+  externalConnected: boolean;
+  sslEnabled: boolean;
+  latencyMs: number;
+  checkedAt: string;
+  error?: string;
 }
 
