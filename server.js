@@ -3,8 +3,9 @@ import { GoogleGenAI } from "@google/genai";
 import crypto4 from "crypto";
 import "dotenv/config";
 import express from "express";
-import fs3 from "fs";
-import path3 from "path";
+import fs4 from "fs";
+import http from "http";
+import path4 from "path";
 import { fileURLToPath } from "url";
 
 // appConfig.js
@@ -230,11 +231,15 @@ function verifySecret(secret, expectedHash, salt) {
 }
 
 // server/db.ts
-import { PGlite } from "@electric-sql/pglite";
 import fs from "fs";
 import mysql from "mysql2/promise";
+import { DatabaseSync } from "node:sqlite";
 import path from "path";
 import { Pool } from "pg";
+function sanitizeConnectionError(err) {
+  const raw = err instanceof Error ? err.message : String(err ?? "Kesalahan koneksi database");
+  return raw.replace(/(postgres(?:ql)?|mysql2?):\/\/[^@\s]+@/gi, "$1://***@");
+}
 function convertPostgresPlaceholdersToMysql(sql, params = []) {
   const orderedParams = [];
   let result = "";
@@ -268,27 +273,69 @@ function convertPostgresPlaceholdersToMysql(sql, params = []) {
   }
   return { sql: result, params: orderedParams };
 }
+function normalizeSqliteParams(params) {
+  return params.map((p) => {
+    if (p === void 0 || p === null) return null;
+    if (typeof p === "boolean") return p ? 1 : 0;
+    if (typeof p === "number" || typeof p === "bigint" || typeof p === "string") return p;
+    if (p instanceof Uint8Array) return p;
+    return String(p);
+  });
+}
 var DatabaseManager = class {
   constructor() {
-    this.dialect = "postgres";
-    this.mode = "PostgreSQL Lokal (PGlite)";
+    this.dialect = "sqlite";
+    this.mode = "SQLite Lokal (.data/homeexa.sqlite)";
     this.externalConnected = false;
+    this.sslEnabled = false;
+    this.lastConnectionError = void 0;
     this.pgPool = null;
     this.mysqlPool = null;
-    this.pglite = null;
+    this.sqlite = null;
+    this.sqliteTxQueue = Promise.resolve();
     this.initPromise = null;
   }
   getInfo() {
     return {
       dialect: this.dialect,
       mode: this.mode,
-      externalConnected: this.externalConnected
+      externalConnected: this.externalConnected,
+      sslEnabled: this.sslEnabled,
+      ...this.lastConnectionError ? { lastConnectionError: this.lastConnectionError } : {}
     };
   }
   async init() {
     if (this.initPromise) return this.initPromise;
     this.initPromise = this.connectAndEnsureSchema();
     return this.initPromise;
+  }
+  async ping() {
+    const start = Date.now();
+    const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+    try {
+      await this.init();
+      await this.query("SELECT 1 AS ok");
+      return {
+        ok: true,
+        dialect: this.dialect,
+        mode: this.mode,
+        externalConnected: this.externalConnected,
+        sslEnabled: this.sslEnabled,
+        latencyMs: Math.max(1, Date.now() - start),
+        checkedAt
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        dialect: this.dialect,
+        mode: this.mode,
+        externalConnected: this.externalConnected,
+        sslEnabled: this.sslEnabled,
+        latencyMs: Math.max(1, Date.now() - start),
+        checkedAt,
+        error: sanitizeConnectionError(err)
+      };
+    }
   }
   resolveExternalConfig() {
     const rawUrl = process.env.DATABASE_URL?.trim();
@@ -318,6 +365,8 @@ var DatabaseManager = class {
             database: dbName,
             waitForConnections: true,
             connectionLimit: 10,
+            enableKeepAlive: true,
+            keepAliveInitialDelay: 1e4,
             ssl: process.env.DB_SSL === "true" ? { rejectUnauthorized: false } : void 0
           }
         };
@@ -329,8 +378,27 @@ var DatabaseManager = class {
     }
     return { type: "local" };
   }
+  resolveSqlitePath() {
+    const customPath = process.env.SQLITE_DB_PATH?.trim();
+    if (customPath) {
+      return path.isAbsolute(customPath) ? customPath : path.resolve(process.cwd(), customPath);
+    }
+    return path.resolve(process.cwd(), ".data", "homeexa.sqlite");
+  }
+  openLocalSqlite(dbPath) {
+    const dir = path.dirname(dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const instance = new DatabaseSync(dbPath);
+    instance.exec("PRAGMA busy_timeout = 5000;");
+    instance.exec("PRAGMA journal_mode = DELETE;");
+    instance.exec("PRAGMA synchronous = FULL;");
+    return instance;
+  }
   async connectAndEnsureSchema() {
     const cfg = this.resolveExternalConfig();
+    this.lastConnectionError = void 0;
     if (cfg.type === "postgres" && cfg.url) {
       try {
         const useSsl = process.env.DB_SSL === "true" || cfg.url.includes("sslmode=require") || cfg.url.includes("ssl=true");
@@ -338,82 +406,138 @@ var DatabaseManager = class {
           connectionString: cfg.url,
           ssl: useSsl ? { rejectUnauthorized: false } : void 0,
           connectionTimeoutMillis: 8e3,
+          idleTimeoutMillis: 3e4,
+          keepAlive: true,
+          keepAliveInitialDelayMillis: 1e4,
           max: 10
         });
         await pool.query("SELECT 1");
         this.pgPool = pool;
         this.dialect = "postgres";
         this.externalConnected = true;
+        this.sslEnabled = useSsl;
         this.mode = "PostgreSQL Eksternal";
         await this.ensureSchema();
         console.log("[HomeExa DB] Connected to external PostgreSQL database.");
         return;
       } catch (err) {
+        const safeErr = sanitizeConnectionError(err);
+        this.lastConnectionError = `PostgreSQL eksternal gagal terhubung (${safeErr})`;
         console.warn(
-          "[HomeExa DB] External PostgreSQL connection failed, falling back to local PGlite:",
-          err instanceof Error ? err.message : err
+          "[HomeExa DB] External PostgreSQL connection failed, falling back to local SQLite:",
+          safeErr
         );
       }
     } else if (cfg.type === "mysql") {
       try {
+        const useSsl = process.env.DB_SSL === "true" || Boolean(cfg.url && (cfg.url.includes("ssl=true") || cfg.url.includes("sslmode=require")));
         const pool = cfg.url ? mysql.createPool({
           uri: cfg.url,
           waitForConnections: true,
           connectionLimit: 10,
-          connectTimeout: 8e3
+          connectTimeout: 8e3,
+          enableKeepAlive: true,
+          keepAliveInitialDelay: 1e4,
+          ssl: useSsl ? { rejectUnauthorized: false } : void 0
         }) : mysql.createPool(cfg.mysqlConfig);
         await pool.query("SELECT 1");
         this.mysqlPool = pool;
         this.dialect = "mysql";
         this.externalConnected = true;
+        this.sslEnabled = useSsl;
         this.mode = "MySQL / MariaDB Eksternal";
         await this.ensureSchema();
         console.log("[HomeExa DB] Connected to external MySQL/MariaDB database.");
         return;
       } catch (err) {
+        const safeErr = sanitizeConnectionError(err);
+        this.lastConnectionError = `MySQL eksternal gagal terhubung (${safeErr})`;
         console.warn(
-          "[HomeExa DB] External MySQL connection failed, falling back to local PGlite:",
-          err instanceof Error ? err.message : err
+          "[HomeExa DB] External MySQL connection failed, falling back to local SQLite:",
+          safeErr
         );
       }
     }
-    const pgDir = path.resolve(process.cwd(), ".data", "pgdata");
-    if (!fs.existsSync(pgDir)) {
-      fs.mkdirSync(pgDir, { recursive: true });
+    const sqlitePath = this.resolveSqlitePath();
+    const relDisplay = path.relative(process.cwd(), sqlitePath) || ".data/homeexa.sqlite";
+    try {
+      this.sqlite = this.openLocalSqlite(sqlitePath);
+      this.dialect = "sqlite";
+      this.externalConnected = false;
+      this.sslEnabled = false;
+      this.mode = `SQLite Lokal (${relDisplay})`;
+      await this.ensureSchema();
+      console.log(`[HomeExa DB] Using local self-contained SQLite (${relDisplay}).`);
+      return;
+    } catch (sqliteErr) {
+      console.warn(
+        `[HomeExa DB] Local SQLite (${relDisplay}) failed, falling back to in-memory SQLite:`,
+        sqliteErr instanceof Error ? sqliteErr.message : sqliteErr
+      );
+      this.sqlite = new DatabaseSync(":memory:");
+      this.dialect = "sqlite";
+      this.externalConnected = false;
+      this.sslEnabled = false;
+      this.mode = "SQLite In-Memory";
+      await this.ensureSchema();
     }
-    this.pglite = new PGlite(pgDir);
-    await this.pglite.waitReady;
-    this.dialect = "postgres";
-    this.externalConnected = false;
-    this.mode = "PostgreSQL Lokal (.data/pgdata)";
-    await this.ensureSchema();
-    console.log("[HomeExa DB] Using local persistent PostgreSQL (.data/pgdata).");
   }
-  async ensureSchema() {
-    const ddl = this.dialect === "mysql" ? MYSQL_SCHEMA_STATEMENTS : POSTGRES_SCHEMA_STATEMENTS;
-    for (const statement of ddl) {
-      await this.execute(statement);
-    }
-  }
-  async query(sql, params = []) {
-    await this.init();
-    if (this.dialect === "mysql" && this.mysqlPool) {
-      const converted = convertPostgresPlaceholdersToMysql(sql, params);
-      const [rows] = await this.mysqlPool.query(converted.sql, converted.params);
-      return rows;
+  async close() {
+    if (this.sqlite) {
+      const instance = this.sqlite;
+      this.sqlite = null;
+      try {
+        instance.close();
+      } catch (err) {
+        console.warn("[HomeExa DB] Error closing SQLite:", err);
+      }
     }
     if (this.pgPool) {
-      const res = await this.pgPool.query(sql, params);
-      return res.rows;
+      try {
+        await this.pgPool.end();
+      } catch (err) {
+        console.warn("[HomeExa DB] Error closing PostgreSQL pool:", err);
+      }
+      this.pgPool = null;
     }
-    if (this.pglite) {
-      const res = await this.pglite.query(sql, params);
-      return res.rows;
+    if (this.mysqlPool) {
+      try {
+        await this.mysqlPool.end();
+      } catch (err) {
+        console.warn("[HomeExa DB] Error closing MySQL pool:", err);
+      }
+      this.mysqlPool = null;
     }
-    throw new Error("Database not initialized");
+    this.initPromise = null;
   }
-  async execute(sql, params = []) {
-    await this.init();
+  async ensureSchema() {
+    const ddl = this.dialect === "mysql" ? MYSQL_SCHEMA_STATEMENTS : this.dialect === "sqlite" ? SQLITE_SCHEMA_STATEMENTS : POSTGRES_SCHEMA_STATEMENTS;
+    for (const statement of ddl) {
+      await this.executeInternal(statement);
+    }
+  }
+  runSqliteQuery(sql, params = []) {
+    if (!this.sqlite) throw new Error("SQLite not initialized");
+    const converted = convertPostgresPlaceholdersToMysql(sql, params);
+    const stmt = this.sqlite.prepare(converted.sql);
+    const rows = stmt.all(...normalizeSqliteParams(converted.params));
+    return rows.map((row) => ({ ...row }));
+  }
+  runSqliteExecute(sql, params = []) {
+    if (!this.sqlite) throw new Error("SQLite not initialized");
+    const converted = convertPostgresPlaceholdersToMysql(sql, params);
+    if (converted.params.length === 0) {
+      this.sqlite.exec(converted.sql);
+      return;
+    }
+    const stmt = this.sqlite.prepare(converted.sql);
+    stmt.run(...normalizeSqliteParams(converted.params));
+  }
+  async executeInternal(sql, params = []) {
+    if (this.dialect === "sqlite" && this.sqlite) {
+      this.runSqliteExecute(sql, params);
+      return;
+    }
     if (this.dialect === "mysql" && this.mysqlPool) {
       const converted = convertPostgresPlaceholdersToMysql(sql, params);
       await this.mysqlPool.query(converted.sql, converted.params);
@@ -423,14 +547,57 @@ var DatabaseManager = class {
       await this.pgPool.query(sql, params);
       return;
     }
-    if (this.pglite) {
-      await this.pglite.query(sql, params);
-      return;
+    throw new Error("Database not initialized");
+  }
+  async query(sql, params = []) {
+    await this.init();
+    if (this.dialect === "sqlite" && this.sqlite) {
+      return this.runSqliteQuery(sql, params);
+    }
+    if (this.dialect === "mysql" && this.mysqlPool) {
+      const converted = convertPostgresPlaceholdersToMysql(sql, params);
+      const [rows] = await this.mysqlPool.query(converted.sql, converted.params);
+      return rows;
+    }
+    if (this.pgPool) {
+      const res = await this.pgPool.query(sql, params);
+      return res.rows;
     }
     throw new Error("Database not initialized");
   }
+  async execute(sql, params = []) {
+    await this.init();
+    await this.executeInternal(sql, params);
+  }
   async transaction(fn) {
     await this.init();
+    if (this.dialect === "sqlite" && this.sqlite) {
+      const sqliteDb = this.sqlite;
+      const runTx = async () => {
+        sqliteDb.exec("BEGIN IMMEDIATE");
+        const tx = {
+          dialect: "sqlite",
+          query: async (sql, params = []) => this.runSqliteQuery(sql, params),
+          execute: async (sql, params = []) => {
+            this.runSqliteExecute(sql, params);
+          }
+        };
+        try {
+          const result = await fn(tx);
+          sqliteDb.exec("COMMIT");
+          return result;
+        } catch (err) {
+          try {
+            sqliteDb.exec("ROLLBACK");
+          } catch {
+          }
+          throw err;
+        }
+      };
+      const next = this.sqliteTxQueue.then(runTx, runTx);
+      this.sqliteTxQueue = next.catch(() => void 0);
+      return next;
+    }
     if (this.dialect === "mysql" && this.mysqlPool) {
       const conn = await this.mysqlPool.getConnection();
       await conn.beginTransaction();
@@ -481,24 +648,207 @@ var DatabaseManager = class {
         client.release();
       }
     }
-    if (this.pglite) {
-      return this.pglite.transaction(async (pgTx) => {
-        const tx = {
-          dialect: "postgres",
-          query: async (sql, params = []) => {
-            const res = await pgTx.query(sql, params);
-            return res.rows;
-          },
-          execute: async (sql, params = []) => {
-            await pgTx.query(sql, params);
-          }
-        };
-        return fn(tx);
-      });
-    }
     throw new Error("Database not initialized");
   }
 };
+var SQLITE_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL,
+    avatar_url TEXT,
+    email_updated_at TEXT,
+    role TEXT NOT NULL,
+    customer_status TEXT,
+    password_hash TEXT,
+    password_salt TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS admin_credentials (
+    id TEXT PRIMARY KEY,
+    username TEXT,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    password_updated_via_reset INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS admin_profiles (
+    id TEXT PRIMARY KEY,
+    username TEXT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL,
+    avatar_url TEXT,
+    email_updated_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS password_reset_challenges (
+    email TEXT PRIMARY KEY,
+    target_type TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    code_salt TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS categories (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE TABLE IF NOT EXISTS providers (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    specialty TEXT NOT NULL,
+    experience_years INTEGER NOT NULL,
+    hourly_rate INTEGER NOT NULL,
+    service_area TEXT NOT NULL,
+    bio TEXT NOT NULL,
+    avatar_url TEXT NOT NULL,
+    rating REAL NOT NULL,
+    review_count INTEGER NOT NULL,
+    available INTEGER NOT NULL DEFAULT 1,
+    verification_status TEXT NOT NULL,
+    rejection_reason TEXT,
+    document_name TEXT NOT NULL,
+    document_type TEXT NOT NULL,
+    document_preview TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS services (
+    id TEXT PRIMARY KEY,
+    category_id TEXT NOT NULL,
+    provider_id TEXT,
+    location TEXT,
+    name TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    unit TEXT NOT NULL,
+    duration_hours INTEGER NOT NULL,
+    rating REAL NOT NULL,
+    review_count INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    image TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    add_ons_json TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    provider_name TEXT NOT NULL,
+    service_id TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    booking_date TEXT NOT NULL,
+    time_period TEXT NOT NULL,
+    time_slot TEXT NOT NULL,
+    hours INTEGER NOT NULL,
+    address TEXT NOT NULL,
+    location_coords_json TEXT,
+    notes TEXT NOT NULL,
+    selected_add_ons_json TEXT NOT NULL,
+    base_subtotal INTEGER NOT NULL,
+    add_ons_subtotal INTEGER NOT NULL,
+    platform_fee INTEGER NOT NULL,
+    total_amount INTEGER NOT NULL,
+    payment_method TEXT NOT NULL,
+    status TEXT NOT NULL,
+    rejection_reason TEXT,
+    completion_proof_url TEXT,
+    completion_note TEXT,
+    completed_at TEXT,
+    rating_given INTEGER,
+    review_comment TEXT,
+    review_photo_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    type TEXT NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS provider_chats (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    sender_role TEXT NOT NULL,
+    sender_user_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS gallery_items (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    category_id TEXT,
+    caption TEXT NOT NULL,
+    image TEXT NOT NULL,
+    provider_name TEXT,
+    service_name TEXT,
+    created_at TEXT,
+    is_work_documentation INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS media_files (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    access_scope TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    original_bytes INTEGER NOT NULL,
+    stored_bytes INTEGER NOT NULL,
+    compression TEXT NOT NULL,
+    content_base64 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS activity_logs (
+    id TEXT PRIMARY KEY,
+    actor_user_id TEXT NOT NULL,
+    actor_role TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS system_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_provider ON orders(provider_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_logs(created_at DESC)`
+];
 var POSTGRES_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
     id VARCHAR(64) PRIMARY KEY,
@@ -685,6 +1035,11 @@ var POSTGRES_SCHEMA_STATEMENTS = [
     summary TEXT NOT NULL,
     metadata_json TEXT,
     created_at VARCHAR(64) NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS system_meta (
+    meta_key VARCHAR(120) PRIMARY KEY,
+    meta_value TEXT NOT NULL,
+    updated_at VARCHAR(64) NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id)`,
@@ -883,12 +1238,19 @@ var MYSQL_SCHEMA_STATEMENTS = [
     metadata_json MEDIUMTEXT,
     created_at VARCHAR(64) NOT NULL,
     INDEX idx_activity_created (created_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  `CREATE TABLE IF NOT EXISTS system_meta (
+    meta_key VARCHAR(120) PRIMARY KEY,
+    meta_value TEXT NOT NULL,
+    updated_at VARCHAR(64) NOT NULL
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 ];
 var db = new DatabaseManager();
 
 // server/mediaStore.ts
 import crypto2 from "crypto";
+import fs2 from "fs";
+import path2 from "path";
 import zlib from "zlib";
 var ALLOWED_MIMES = /* @__PURE__ */ new Set([
   "image/png",
@@ -898,9 +1260,53 @@ var ALLOWED_MIMES = /* @__PURE__ */ new Set([
   "image/gif",
   "application/pdf"
 ]);
-var MAX_RAW_FILE_BYTES = 3 * 1024 * 1024;
+var IMAGE_EXT_BY_MIME = {
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/png": ".png",
+  "image/webp": ".webp",
+  "image/gif": ".gif"
+};
+var MIME_BY_IMAGE_EXT = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif"
+};
+var MAX_RAW_FILE_BYTES = 5 * 1024 * 1024;
+function getPublicUploadsDir() {
+  return path2.resolve(process.cwd(), "public", "uploads");
+}
+function ensurePublicUploadsDir() {
+  const dir = getPublicUploadsDir();
+  if (!fs2.existsSync(dir)) {
+    fs2.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+function resolveConfinedUploadPath(filename) {
+  const trimmed = filename.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\")) {
+    return null;
+  }
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,180}$/.test(trimmed)) {
+    return null;
+  }
+  const ext = path2.extname(trimmed).toLowerCase();
+  if (!MIME_BY_IMAGE_EXT[ext]) {
+    return null;
+  }
+  const uploadsDir = getPublicUploadsDir();
+  const resolved = path2.resolve(uploadsDir, trimmed);
+  if (!resolved.startsWith(uploadsDir + path2.sep)) {
+    return null;
+  }
+  return resolved;
+}
 function parseBase64DataUrl(dataUrl) {
   const trimmed = dataUrl.trim();
+  if (/^blob:/i.test(trimmed)) return null;
   const match = /^data:([a-z0-9.+/-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(trimmed);
   if (!match) return null;
   const mimeType = match[1].toLowerCase() === "image/jpg" ? "image/jpeg" : match[1].toLowerCase();
@@ -908,6 +1314,108 @@ function parseBase64DataUrl(dataUrl) {
   const buffer = Buffer.from(match[2], "base64");
   if (buffer.length === 0 || buffer.length > MAX_RAW_FILE_BYTES) return null;
   return { mimeType, buffer };
+}
+async function saveDataUrlToPublicUpload(input, executor) {
+  const parsed = parseBase64DataUrl(input.dataUrl);
+  if (!parsed) return null;
+  const ext = IMAGE_EXT_BY_MIME[parsed.mimeType];
+  if (!ext) return null;
+  const uniqueToken = crypto2.randomUUID().replace(/-/g, "").slice(0, 16);
+  const safePrefix = input.purpose.replace(/[^a-z0-9_-]/gi, "");
+  const filename = `${safePrefix}-${uniqueToken}${ext}`;
+  const uploadsDir = ensurePublicUploadsDir();
+  const targetPath = resolveConfinedUploadPath(filename);
+  if (!targetPath || !targetPath.startsWith(uploadsDir + path2.sep)) {
+    return null;
+  }
+  fs2.writeFileSync(targetPath, parsed.buffer);
+  const originalBytes = parsed.buffer.length;
+  const gzipped = zlib.gzipSync(parsed.buffer, { level: 9 });
+  const useGzip = gzipped.length < originalBytes;
+  const finalBuffer = useGzip ? gzipped : parsed.buffer;
+  const compression = useGzip ? "gzip" : "none";
+  const storedBytes = finalBuffer.length;
+  const id = `file-${uniqueToken}`;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const runner = executor ?? db;
+  await runner.execute(
+    `INSERT INTO media_files (
+      id, owner_user_id, purpose, access_scope, original_name, mime_type,
+      original_bytes, stored_bytes, compression, content_base64, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      id,
+      input.ownerUserId,
+      input.purpose,
+      "public",
+      filename,
+      parsed.mimeType,
+      originalBytes,
+      storedBytes,
+      compression,
+      finalBuffer.toString("base64"),
+      now
+    ]
+  );
+  return {
+    id,
+    filename,
+    url: `/uploads/${filename}`,
+    originalBytes,
+    storedBytes,
+    mimeType: parsed.mimeType
+  };
+}
+function collectEmbeddedPublicImages() {
+  const uploadsDir = getPublicUploadsDir();
+  if (!fs2.existsSync(uploadsDir)) return [];
+  const entries = fs2.readdirSync(uploadsDir, { withFileTypes: true });
+  const images = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.name.startsWith(".")) continue;
+    const resolved = resolveConfinedUploadPath(entry.name);
+    if (!resolved) continue;
+    const ext = path2.extname(entry.name).toLowerCase();
+    const mimeType = MIME_BY_IMAGE_EXT[ext];
+    if (!mimeType) continue;
+    try {
+      const buf = fs2.readFileSync(resolved);
+      if (buf.length === 0 || buf.length > MAX_RAW_FILE_BYTES) continue;
+      images.push({
+        path: `/uploads/${entry.name}`,
+        filename: entry.name,
+        mimeType,
+        base64: buf.toString("base64")
+      });
+    } catch {
+    }
+  }
+  return images;
+}
+function restorePublicImageFromBase64(input) {
+  if (typeof input.base64 !== "string" || !input.base64.trim()) return null;
+  let rawBase64 = input.base64.trim();
+  let detectedMime = input.mimeType?.toLowerCase();
+  if (rawBase64.startsWith("data:")) {
+    const parsed = parseBase64DataUrl(rawBase64);
+    if (!parsed || !IMAGE_EXT_BY_MIME[parsed.mimeType]) return null;
+    rawBase64 = parsed.buffer.toString("base64");
+    detectedMime = parsed.mimeType;
+  }
+  const candidateName = input.filename?.trim() || (typeof input.path === "string" && input.path.startsWith("/uploads/") ? input.path.slice("/uploads/".length).trim() : "");
+  const resolved = resolveConfinedUploadPath(candidateName);
+  if (!resolved) return null;
+  const ext = path2.extname(candidateName).toLowerCase();
+  const expectedMime = MIME_BY_IMAGE_EXT[ext];
+  if (!expectedMime) return null;
+  if (detectedMime && detectedMime !== "image/jpg" && !IMAGE_EXT_BY_MIME[detectedMime]) {
+    return null;
+  }
+  const buffer = Buffer.from(rawBase64, "base64");
+  if (buffer.length === 0 || buffer.length > MAX_RAW_FILE_BYTES) return null;
+  ensurePublicUploadsDir();
+  fs2.writeFileSync(resolved, buffer);
+  return `/uploads/${candidateName}`;
 }
 async function saveDataUrlToMediaFile(input, executor) {
   const parsed = parseBase64DataUrl(input.dataUrl);
@@ -974,11 +1482,59 @@ async function getMediaFileById(id) {
     createdAt: row.created_at
   };
 }
+async function listMediaFilesMetadata(limit = 100, offset = 0) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  const safeOffset = Math.max(Number(offset) || 0, 0);
+  const rows = await db.query(
+    `SELECT id, owner_user_id, purpose, access_scope, original_name, mime_type,
+            original_bytes, stored_bytes, compression, created_at
+     FROM media_files
+     ORDER BY created_at DESC
+     LIMIT $1 OFFSET $2`,
+    [safeLimit, safeOffset]
+  );
+  return rows.map((row) => ({
+    id: String(row.id),
+    ownerUserId: String(row.owner_user_id),
+    purpose: row.purpose,
+    accessScope: row.access_scope,
+    originalName: String(row.original_name),
+    mimeType: String(row.mime_type),
+    originalBytes: Number(row.original_bytes),
+    storedBytes: Number(row.stored_bytes),
+    compression: String(row.compression),
+    createdAt: String(row.created_at)
+  }));
+}
+async function collectAllMediaRowsForBackup(includeRestricted) {
+  const rows = includeRestricted ? await db.query(
+    `SELECT id, owner_user_id, purpose, access_scope, original_name, mime_type,
+                original_bytes, stored_bytes, compression, content_base64, created_at
+         FROM media_files ORDER BY created_at DESC`
+  ) : await db.query(
+    `SELECT id, owner_user_id, purpose, access_scope, original_name, mime_type,
+                original_bytes, stored_bytes, compression, content_base64, created_at
+         FROM media_files WHERE access_scope = 'public' ORDER BY created_at DESC`
+  );
+  return rows.map((row) => ({
+    id: String(row.id),
+    ownerUserId: String(row.owner_user_id),
+    purpose: row.purpose,
+    accessScope: row.access_scope,
+    originalName: String(row.original_name),
+    mimeType: String(row.mime_type),
+    originalBytes: Number(row.original_bytes),
+    storedBytes: Number(row.stored_bytes),
+    compression: String(row.compression),
+    contentBase64: String(row.content_base64),
+    createdAt: String(row.created_at)
+  }));
+}
 
 // server/repository.ts
 import crypto3 from "crypto";
-import fs2 from "fs";
-import path2 from "path";
+import fs3 from "fs";
+import path3 from "path";
 function createInitialSeed() {
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const users = [
@@ -1430,15 +1986,43 @@ var MarketplaceRepository = class {
     const catCount = Number(existingCats[0]?.cnt ?? 0);
     const userCount = Number(existingUsers[0]?.cnt ?? 0);
     if (catCount > 0 || userCount > 0) {
+      const info = db.getInfo();
+      const directExecutor = {
+        dialect: info.dialect,
+        query: (sql, params) => db.query(sql, params),
+        execute: (sql, params) => db.execute(sql, params)
+      };
+      const seedMarker = await this.getSystemMeta("initial_seed_completed", directExecutor);
+      if (!seedMarker) {
+        await this.setSystemMeta("initial_seed_completed", "true", directExecutor);
+      }
+      await this.recordActivity(
+        {
+          actorUserId: "system",
+          actorRole: "system",
+          actorName: "Sistem HomeExa",
+          action: "SYSTEM_DB_READY",
+          entityType: "database",
+          entityId: info.dialect,
+          summary: `Server HomeExa terhubung ke ${info.mode}${info.sslEnabled ? " (SSL aktif)" : ""}.`,
+          metadata: {
+            dialect: info.dialect,
+            mode: info.mode,
+            externalConnected: info.externalConnected,
+            sslEnabled: info.sslEnabled
+          }
+        },
+        directExecutor
+      );
       return;
     }
-    const legacyStorePath = path2.resolve(process.cwd(), ".data", "homeexa-store.json");
-    const legacySessionsPath = path2.resolve(process.cwd(), ".data", "homeexa-sessions.json");
+    const legacyStorePath = path3.resolve(process.cwd(), ".data", "homeexa-store.json");
+    const legacySessionsPath = path3.resolve(process.cwd(), ".data", "homeexa-sessions.json");
     let sourceState = null;
     let migratedFromLegacy = false;
-    if (fs2.existsSync(legacyStorePath)) {
+    if (fs3.existsSync(legacyStorePath)) {
       try {
-        const parsed = JSON.parse(fs2.readFileSync(legacyStorePath, "utf-8"));
+        const parsed = JSON.parse(fs3.readFileSync(legacyStorePath, "utf-8"));
         if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.categories)) {
           sourceState = parsed;
           migratedFromLegacy = true;
@@ -1453,12 +2037,11 @@ var MarketplaceRepository = class {
       for (const user of sourceState.users) {
         let avatarUrl = user.avatarUrl ?? null;
         if (avatarUrl && avatarUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: avatarUrl,
               ownerUserId: user.id,
               purpose: "avatar",
-              accessScope: "public",
               originalName: `avatar-${user.id}`
             },
             tx
@@ -1508,12 +2091,11 @@ var MarketplaceRepository = class {
         const ap = sourceState.adminProfile;
         let avatarUrl = ap.avatarUrl ?? null;
         if (avatarUrl && avatarUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: avatarUrl,
               ownerUserId: "admin-root",
               purpose: "avatar",
-              accessScope: "public",
               originalName: "avatar-admin"
             },
             tx
@@ -1546,12 +2128,11 @@ var MarketplaceRepository = class {
       for (const prov of sourceState.providers) {
         let avatarUrl = prov.avatarUrl;
         if (avatarUrl && avatarUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: avatarUrl,
               ownerUserId: prov.userId,
               purpose: "avatar",
-              accessScope: "public",
               originalName: `provider-avatar-${prov.id}`
             },
             tx
@@ -1604,12 +2185,11 @@ var MarketplaceRepository = class {
       for (const srv of sourceState.services) {
         let srvImage = srv.image;
         if (srvImage && srvImage.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: srvImage,
               ownerUserId: "system",
               purpose: "service_image",
-              accessScope: "public",
               originalName: `service-${srv.id}`
             },
             tx
@@ -1642,12 +2222,11 @@ var MarketplaceRepository = class {
       for (const order of sourceState.orders) {
         let proofUrl = order.completionProofUrl ?? null;
         if (proofUrl && proofUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: proofUrl,
               ownerUserId: order.providerId,
               purpose: "completion_proof",
-              accessScope: "public",
               originalName: `proof-${order.id}`
             },
             tx
@@ -1656,12 +2235,11 @@ var MarketplaceRepository = class {
         }
         let reviewPhotoUrl = order.reviewPhotoUrl ?? null;
         if (reviewPhotoUrl && reviewPhotoUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: reviewPhotoUrl,
               ownerUserId: order.customerId,
               purpose: "review_photo",
-              accessScope: "public",
               originalName: `review-${order.id}`
             },
             tx
@@ -1750,12 +2328,11 @@ var MarketplaceRepository = class {
       for (const gal of sourceState.galleryItems ?? []) {
         let galImg = gal.image;
         if (galImg && galImg.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: galImg,
               ownerUserId: "system",
               purpose: "gallery",
-              accessScope: "public",
               originalName: `gallery-${gal.id}`
             },
             tx
@@ -1781,10 +2358,10 @@ var MarketplaceRepository = class {
           ]
         );
       }
-      if (fs2.existsSync(legacySessionsPath)) {
+      if (fs3.existsSync(legacySessionsPath)) {
         try {
           const sessions = JSON.parse(
-            fs2.readFileSync(legacySessionsPath, "utf-8")
+            fs3.readFileSync(legacySessionsPath, "utf-8")
           );
           const nowMs = Date.now();
           if (Array.isArray(sessions)) {
@@ -1807,6 +2384,7 @@ var MarketplaceRepository = class {
         } catch {
         }
       }
+      await this.setSystemMeta("initial_seed_completed", "true", tx);
       await this.recordActivity(
         {
           actorUserId: "system",
@@ -1827,9 +2405,36 @@ var MarketplaceRepository = class {
       );
     });
   }
+  async getSystemMeta(key, executor) {
+    const runner = executor ?? db;
+    const rows = await runner.query(
+      `SELECT meta_value FROM system_meta WHERE meta_key = $1`,
+      [key]
+    );
+    return rows[0]?.meta_value !== void 0 ? String(rows[0].meta_value) : null;
+  }
+  async setSystemMeta(key, value, executor) {
+    const runner = executor ?? db;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const existing = await this.getSystemMeta(key, runner);
+    if (existing !== null) {
+      await runner.execute(
+        `UPDATE system_meta SET meta_value = $1, updated_at = $2 WHERE meta_key = $3`,
+        [value, now, key]
+      );
+    } else {
+      await runner.execute(
+        `INSERT INTO system_meta (meta_key, meta_value, updated_at) VALUES ($1, $2, $3)`,
+        [key, value, now]
+      );
+    }
+  }
   toPublicUser(user) {
-    const { passwordHash: _ph, passwordSalt: _ps, ...publicFields } = user;
-    return publicFields;
+    const { passwordHash, passwordSalt: _ps, ...publicFields } = user;
+    return {
+      ...publicFields,
+      hasPassword: Boolean(passwordHash)
+    };
   }
   async getAdminCredential() {
     await this.init();
@@ -1959,6 +2564,7 @@ var MarketplaceRepository = class {
       avatarUrl: profile?.avatarUrl,
       emailUpdatedAt: profile?.emailUpdatedAt,
       role: "admin",
+      hasPassword: Boolean(cred || (process.env.ADMIN_PASSCODE?.trim()?.length ?? 0) > 0),
       createdAt: profile?.createdAt ?? cred?.claimedAt ?? (/* @__PURE__ */ new Date()).toISOString()
     };
   }
@@ -2571,6 +3177,18 @@ var MarketplaceRepository = class {
       ]
     );
   }
+  async findGalleryItemById(id) {
+    await this.init();
+    const rows = await db.query(
+      `SELECT * FROM gallery_items WHERE id = $1`,
+      [id]
+    );
+    return rows[0] ? mapGalleryRow(rows[0]) : null;
+  }
+  async deleteGalleryItem(id) {
+    await this.init();
+    await db.execute(`DELETE FROM gallery_items WHERE id = $1`, [id]);
+  }
   // Activity Audit Logs
   async recordActivity(input, executor) {
     const entry = {
@@ -2611,25 +3229,44 @@ var MarketplaceRepository = class {
   }
   async listActivityLogs(options) {
     await this.init();
-    const limit = Math.min(Math.max(Number(options?.limit ?? 150), 1), 500);
-    const rows = await db.query(
-      `SELECT * FROM activity_logs ORDER BY created_at DESC LIMIT $1`,
-      [limit]
-    );
-    let logs = rows.map(mapActivityLogRow);
+    const limit = Math.min(Math.max(Number(options?.limit ?? 100), 1), 500);
+    const offset = Math.max(Number(options?.offset ?? 0), 0);
+    const clauses = [];
+    const params = [];
     if (options?.role && options.role !== "all") {
-      logs = logs.filter((l) => l.actorRole === options.role);
+      params.push(options.role.trim());
+      clauses.push(`actor_role = $${params.length}`);
     }
     if (options?.action && options.action !== "all") {
-      logs = logs.filter((l) => l.action === options.action);
+      params.push(options.action.trim());
+      clauses.push(`action = $${params.length}`);
     }
     if (options?.query && options.query.trim()) {
-      const q = options.query.trim().toLowerCase();
-      logs = logs.filter(
-        (l) => l.summary.toLowerCase().includes(q) || l.actorName.toLowerCase().includes(q) || l.entityId.toLowerCase().includes(q) || l.action.toLowerCase().includes(q)
+      const pattern = `%${options.query.trim()}%`;
+      params.push(pattern);
+      const pIdx = params.length;
+      clauses.push(
+        `(LOWER(summary) LIKE LOWER($${pIdx}) OR LOWER(actor_name) LIKE LOWER($${pIdx}) OR LOWER(entity_id) LIKE LOWER($${pIdx}) OR LOWER(action) LIKE LOWER($${pIdx}))`
       );
     }
-    return logs;
+    const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const countRows = await db.query(
+      `SELECT COUNT(*) AS cnt FROM activity_logs ${whereClause}`,
+      params
+    );
+    const total = Number(countRows[0]?.cnt ?? 0);
+    const limitParamIdx = params.length + 1;
+    const offsetParamIdx = params.length + 2;
+    const rows = await db.query(
+      `SELECT * FROM activity_logs ${whereClause} ORDER BY created_at DESC LIMIT $${limitParamIdx} OFFSET $${offsetParamIdx}`,
+      [...params, limit, offset]
+    );
+    const logs = rows.map(mapActivityLogRow);
+    return {
+      logs,
+      total,
+      hasMore: offset + logs.length < total
+    };
   }
   async getStorageSummary() {
     await this.init();
@@ -2644,10 +3281,480 @@ var MarketplaceRepository = class {
       dialect: info.dialect,
       mode: info.mode,
       externalConnected: info.externalConnected,
+      sslEnabled: info.sslEnabled,
+      ...info.lastConnectionError ? { lastConnectionError: info.lastConnectionError } : {},
       totalFiles: Number(fileRows[0]?.cnt ?? 0),
       totalOriginalBytes: Number(fileRows[0]?.orig ?? 0),
       totalStoredBytes: Number(fileRows[0]?.stored ?? 0),
       totalActivityLogs: Number(logRows[0]?.cnt ?? 0)
+    };
+  }
+  async exportMarketplaceSnapshot(options) {
+    await this.init();
+    const includeRestricted = Boolean(options?.includeRestrictedMedia);
+    const [
+      users,
+      adminProfile,
+      categories,
+      providers,
+      services,
+      orders,
+      notifications,
+      providerChats,
+      galleryItems,
+      mediaFiles,
+      embeddedMediaFiles,
+      activityResult,
+      storage
+    ] = await Promise.all([
+      this.listUsers(),
+      this.getAdminProfile(),
+      this.listCategories(false),
+      this.listProviders(),
+      this.listServices(),
+      this.listOrders(),
+      db.query(`SELECT * FROM notifications ORDER BY created_at DESC`),
+      this.listProviderChats(),
+      this.listGalleryItems(),
+      listMediaFilesMetadata(500, 0),
+      collectAllMediaRowsForBackup(includeRestricted),
+      this.listActivityLogs({ limit: 500, offset: 0 }),
+      this.getStorageSummary()
+    ]);
+    const embeddedImages = collectEmbeddedPublicImages();
+    return {
+      version: 2,
+      exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      brand: APP_CONFIG.brandName,
+      storage,
+      counts: {
+        users: users.length,
+        categories: categories.length,
+        providers: providers.length,
+        services: services.length,
+        orders: orders.length,
+        notifications: notifications.length,
+        providerChats: providerChats.length,
+        galleryItems: galleryItems.length,
+        mediaFiles: mediaFiles.length,
+        embeddedImages: embeddedImages.length,
+        activityLogs: activityResult.total
+      },
+      data: {
+        users: users.map((u) => this.toPublicUser(u)),
+        adminProfile,
+        categories,
+        providers,
+        services,
+        orders,
+        notifications: notifications.map(mapNotificationRow),
+        providerChats,
+        galleryItems,
+        mediaFilesMetadata: mediaFiles,
+        activityLogs: activityResult.logs
+      },
+      embeddedImages,
+      embeddedMediaFiles
+    };
+  }
+  async importMarketplaceBackup(rawPayload, actor) {
+    await this.init();
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Format file backup JSON tidak valid.");
+    }
+    const payload = rawPayload;
+    const data = payload.data;
+    if (!data || typeof data !== "object") {
+      throw new Error("Struktur 'data' tidak ditemukan di dalam file backup JSON.");
+    }
+    const users = Array.isArray(data.users) ? data.users : null;
+    const categories = Array.isArray(data.categories) ? data.categories : null;
+    const providers = Array.isArray(data.providers) ? data.providers : null;
+    const services = Array.isArray(data.services) ? data.services : null;
+    const orders = Array.isArray(data.orders) ? data.orders : null;
+    if (!users || !categories || !providers || !services || !orders) {
+      throw new Error(
+        "File backup tidak lengkap. Pastikan berisi users, categories, providers, services, dan orders."
+      );
+    }
+    const notifications = Array.isArray(data.notifications) ? data.notifications : [];
+    const providerChats = Array.isArray(data.providerChats) ? data.providerChats : [];
+    const galleryItems = Array.isArray(data.galleryItems) ? data.galleryItems : [];
+    const adminProfile = data.adminProfile && typeof data.adminProfile === "object" ? data.adminProfile : null;
+    let restoredImagesCount = 0;
+    if (Array.isArray(payload.embeddedImages)) {
+      for (const item of payload.embeddedImages) {
+        if (!item || typeof item !== "object" || typeof item.base64 !== "string") continue;
+        const restoredPath = restorePublicImageFromBase64({
+          filename: typeof item.filename === "string" ? item.filename : void 0,
+          path: typeof item.path === "string" ? item.path : void 0,
+          mimeType: typeof item.mimeType === "string" ? item.mimeType : void 0,
+          base64: item.base64
+        });
+        if (restoredPath) {
+          restoredImagesCount += 1;
+        }
+      }
+    }
+    const resolveImportedImage = async (rawUrl, ownerUserId, purpose, tx) => {
+      if (typeof rawUrl !== "string") return void 0;
+      const trimmed = rawUrl.trim();
+      if (!trimmed || /^blob:/i.test(trimmed)) return void 0;
+      if (trimmed.startsWith("data:")) {
+        const saved = await saveDataUrlToPublicUpload(
+          {
+            dataUrl: trimmed,
+            ownerUserId,
+            purpose
+          },
+          tx
+        );
+        if (saved) {
+          restoredImagesCount += 1;
+          return saved.url;
+        }
+        return void 0;
+      }
+      if (trimmed.startsWith("/") && !trimmed.includes("..")) {
+        return trimmed;
+      }
+      return void 0;
+    };
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.transaction(async (tx) => {
+      const existingUsersRows = await tx.query(`SELECT id, email, password_hash, password_salt FROM users`);
+      const credsById = /* @__PURE__ */ new Map();
+      const credsByEmail = /* @__PURE__ */ new Map();
+      for (const row of existingUsersRows) {
+        const pair = {
+          hash: row.password_hash ? String(row.password_hash) : null,
+          salt: row.password_salt ? String(row.password_salt) : null
+        };
+        credsById.set(String(row.id), pair);
+        credsByEmail.set(String(row.email).toLowerCase(), pair);
+      }
+      await tx.execute(`DELETE FROM notifications`);
+      await tx.execute(`DELETE FROM provider_chats`);
+      await tx.execute(`DELETE FROM gallery_items`);
+      await tx.execute(`DELETE FROM orders`);
+      await tx.execute(`DELETE FROM services`);
+      await tx.execute(`DELETE FROM providers`);
+      await tx.execute(`DELETE FROM categories`);
+      await tx.execute(`DELETE FROM users`);
+      if (Array.isArray(payload.embeddedMediaFiles)) {
+        const mediaRows = payload.embeddedMediaFiles;
+        if (actor.role === "admin") {
+          await tx.execute(`DELETE FROM media_files`);
+        } else {
+          await tx.execute(`DELETE FROM media_files WHERE access_scope = 'public'`);
+        }
+        for (const mf of mediaRows) {
+          if (!mf || typeof mf.id !== "string" || typeof mf.contentBase64 !== "string" || typeof mf.mimeType !== "string") {
+            continue;
+          }
+          if (actor.role !== "admin" && mf.accessScope === "restricted") {
+            continue;
+          }
+          await tx.execute(
+            `INSERT INTO media_files (
+              id, owner_user_id, purpose, access_scope, original_name, mime_type,
+              original_bytes, stored_bytes, compression, content_base64, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+            [
+              String(mf.id),
+              String(mf.ownerUserId || "system"),
+              String(mf.purpose || "gallery"),
+              mf.accessScope === "restricted" ? "restricted" : "public",
+              String(mf.originalName || mf.id),
+              String(mf.mimeType),
+              Number(mf.originalBytes || 0),
+              Number(mf.storedBytes || 0),
+              mf.compression === "gzip" ? "gzip" : "none",
+              mf.contentBase64,
+              String(mf.createdAt || now)
+            ]
+          );
+        }
+      }
+      for (const u of users) {
+        if (!u || !u.id || !u.email || !u.name) continue;
+        const emailLower = String(u.email).trim().toLowerCase();
+        const existingCred = credsById.get(String(u.id)) ?? credsByEmail.get(emailLower);
+        const resolvedAvatar = await resolveImportedImage(
+          u.avatarUrl,
+          String(u.id),
+          "avatar",
+          tx
+        );
+        await tx.execute(
+          `INSERT INTO users (
+            id, username, name, email, phone, address, avatar_url, email_updated_at,
+            role, customer_status, password_hash, password_salt, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+          [
+            String(u.id),
+            u.username ? String(u.username) : null,
+            String(u.name),
+            emailLower,
+            String(u.phone ?? ""),
+            String(u.address ?? ""),
+            resolvedAvatar ?? null,
+            u.emailUpdatedAt ? String(u.emailUpdatedAt) : null,
+            u.role === "provider" || u.role === "admin" ? u.role : "customer",
+            u.customerStatus ?? null,
+            existingCred?.hash ?? null,
+            existingCred?.salt ?? null,
+            String(u.createdAt || now)
+          ]
+        );
+      }
+      if (adminProfile && adminProfile.name && adminProfile.email) {
+        const resolvedAdminAvatar = await resolveImportedImage(
+          adminProfile.avatarUrl,
+          "admin-root",
+          "avatar",
+          tx
+        );
+        await tx.execute(`DELETE FROM admin_profiles WHERE id = $1`, ["admin-root"]);
+        await tx.execute(
+          `INSERT INTO admin_profiles (
+            id, username, name, email, phone, address, avatar_url, email_updated_at, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [
+            "admin-root",
+            adminProfile.username ? String(adminProfile.username) : null,
+            String(adminProfile.name),
+            String(adminProfile.email).trim().toLowerCase(),
+            String(adminProfile.phone ?? "-"),
+            String(adminProfile.address ?? "Kantor Pusat HomeExa"),
+            resolvedAdminAvatar ?? null,
+            adminProfile.emailUpdatedAt ? String(adminProfile.emailUpdatedAt) : null,
+            String(adminProfile.createdAt || now)
+          ]
+        );
+      }
+      for (const cat of categories) {
+        if (!cat || !cat.id || !cat.name) continue;
+        await tx.execute(
+          `INSERT INTO categories (id, name, slug, summary, active) VALUES ($1, $2, $3, $4, $5)`,
+          [
+            String(cat.id),
+            String(cat.name),
+            String(cat.slug || cat.id),
+            String(cat.summary ?? ""),
+            Boolean(cat.active ?? true)
+          ]
+        );
+      }
+      for (const prov of providers) {
+        if (!prov || !prov.id || !prov.userId) continue;
+        const resolvedAvatar = await resolveImportedImage(prov.avatarUrl, String(prov.userId), "avatar", tx) ?? "/src/assets/images/provider_portrait_regina_1796803096807.jpg";
+        const safeDocPreview = typeof prov.documentPreview === "string" && !prov.documentPreview.includes("..") && !/^blob:/i.test(prov.documentPreview) ? prov.documentPreview : null;
+        await tx.execute(
+          `INSERT INTO providers (
+            id, user_id, display_name, category_id, specialty, experience_years, hourly_rate,
+            service_area, bio, avatar_url, rating, review_count, available, verification_status,
+            rejection_reason, document_name, document_type, document_preview, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+          [
+            String(prov.id),
+            String(prov.userId),
+            String(prov.displayName),
+            String(prov.categoryId),
+            String(prov.specialty ?? ""),
+            Number(prov.experienceYears ?? 1),
+            Number(prov.hourlyRate ?? 1e5),
+            String(prov.serviceArea ?? ""),
+            String(prov.bio ?? ""),
+            resolvedAvatar,
+            Number(prov.rating ?? 5),
+            Number(prov.reviewCount ?? 0),
+            Boolean(prov.available ?? true),
+            prov.verificationStatus ?? "pending_verification",
+            prov.rejectionReason ?? null,
+            String(prov.documentName ?? "dokumen.pdf"),
+            String(prov.documentType ?? "application/pdf"),
+            safeDocPreview,
+            String(prov.updatedAt || now)
+          ]
+        );
+      }
+      for (const srv of services) {
+        if (!srv || !srv.id || !srv.name) continue;
+        const resolvedImage = await resolveImportedImage(srv.image, "system", "service_image", tx) ?? "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
+        await tx.execute(
+          `INSERT INTO services (
+            id, category_id, provider_id, location, name, price, unit, duration_hours,
+            rating, review_count, description, image, active, add_ons_json
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+          [
+            String(srv.id),
+            String(srv.categoryId),
+            srv.providerId ? String(srv.providerId) : null,
+            srv.location ? String(srv.location) : null,
+            String(srv.name),
+            Number(srv.price ?? 1e5),
+            String(srv.unit ?? "jam"),
+            Number(srv.durationHours ?? 2),
+            Number(srv.rating ?? 5),
+            Number(srv.reviewCount ?? 0),
+            String(srv.description ?? ""),
+            resolvedImage,
+            Boolean(srv.active ?? true),
+            JSON.stringify(Array.isArray(srv.addOns) ? srv.addOns : [])
+          ]
+        );
+      }
+      for (const order of orders) {
+        if (!order || !order.id || !order.customerId) continue;
+        const resolvedProof = await resolveImportedImage(
+          order.completionProofUrl,
+          String(order.providerId),
+          "completion_proof",
+          tx
+        );
+        const resolvedReviewPhoto = await resolveImportedImage(
+          order.reviewPhotoUrl,
+          String(order.customerId),
+          "review_photo",
+          tx
+        );
+        await tx.execute(
+          `INSERT INTO orders (
+            id, customer_id, customer_name, customer_phone, provider_id, provider_name,
+            service_id, service_name, category_id, booking_date, time_period, time_slot, hours,
+            address, location_coords_json, notes, selected_add_ons_json, base_subtotal,
+            add_ons_subtotal, platform_fee, total_amount, payment_method, status, rejection_reason,
+            completion_proof_url, completion_note, completed_at, rating_given, review_comment,
+            review_photo_url, created_at, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+            $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32
+          )`,
+          [
+            String(order.id),
+            String(order.customerId),
+            String(order.customerName ?? ""),
+            String(order.customerPhone ?? ""),
+            String(order.providerId ?? ""),
+            String(order.providerName ?? ""),
+            String(order.serviceId ?? ""),
+            String(order.serviceName ?? ""),
+            String(order.categoryId ?? ""),
+            String(order.bookingDate ?? ""),
+            String(order.timePeriod ?? "Morning"),
+            String(order.timeSlot ?? "08:00 am"),
+            Number(order.hours ?? 1),
+            String(order.address ?? ""),
+            order.locationCoords ? JSON.stringify(order.locationCoords) : null,
+            String(order.notes ?? ""),
+            JSON.stringify(Array.isArray(order.selectedAddOns) ? order.selectedAddOns : []),
+            Number(order.baseSubtotal ?? 0),
+            Number(order.addOnsSubtotal ?? 0),
+            Number(order.platformFee ?? 0),
+            Number(order.totalAmount ?? 0),
+            String(order.paymentMethod ?? "QRIS Instan"),
+            String(order.status ?? "waiting_provider"),
+            order.rejectionReason ?? null,
+            resolvedProof ?? null,
+            order.completionNote ?? null,
+            order.completedAt ?? null,
+            order.ratingGiven ?? null,
+            order.reviewComment ?? null,
+            resolvedReviewPhoto ?? null,
+            String(order.createdAt || now),
+            String(order.updatedAt || now)
+          ]
+        );
+      }
+      for (const notif of notifications) {
+        if (!notif || !notif.id || !notif.userId) continue;
+        await tx.execute(
+          `INSERT INTO notifications (id, user_id, title, message, type, is_read, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            String(notif.id),
+            String(notif.userId),
+            String(notif.title ?? ""),
+            String(notif.message ?? ""),
+            String(notif.type ?? "info"),
+            Boolean(notif.read),
+            String(notif.createdAt || now)
+          ]
+        );
+      }
+      for (const chat of providerChats) {
+        if (!chat || !chat.id || !chat.providerId) continue;
+        await tx.execute(
+          `INSERT INTO provider_chats (
+            id, provider_id, sender_role, sender_user_id, sender_name, message, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            String(chat.id),
+            String(chat.providerId),
+            chat.senderRole === "admin" ? "admin" : "provider",
+            String(chat.senderUserId ?? ""),
+            String(chat.senderName ?? ""),
+            String(chat.message ?? ""),
+            String(chat.createdAt || now)
+          ]
+        );
+      }
+      for (const gal of galleryItems) {
+        if (!gal || !gal.id || !gal.title) continue;
+        const resolvedGalImg = await resolveImportedImage(gal.image, "system", "gallery", tx) ?? "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
+        await tx.execute(
+          `INSERT INTO gallery_items (
+            id, title, category, category_id, caption, image, provider_name, service_name,
+            created_at, is_work_documentation
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            String(gal.id),
+            String(gal.title),
+            String(gal.category ?? "Dokumentasi Layanan"),
+            gal.categoryId ? String(gal.categoryId) : null,
+            String(gal.caption ?? ""),
+            resolvedGalImg,
+            gal.providerName ? String(gal.providerName) : null,
+            gal.serviceName ? String(gal.serviceName) : null,
+            String(gal.createdAt || now),
+            Boolean(gal.isWorkDocumentation)
+          ]
+        );
+      }
+      await this.setSystemMeta("initial_seed_completed", "true", tx);
+      await this.setSystemMeta("last_backup_restore_at", now, tx);
+      await this.recordActivity(
+        {
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          actorName: actor.name,
+          action: "BACKUP_RESTORE",
+          entityType: "database",
+          entityId: "sqlite",
+          summary: `${actor.name} memulihkan database lokal & aset gambar dari file backup JSON.`,
+          metadata: {
+            users: users.length,
+            providers: providers.length,
+            services: services.length,
+            orders: orders.length,
+            galleryItems: galleryItems.length,
+            restoredImagesCount
+          }
+        },
+        tx
+      );
+    });
+    return {
+      restoredImagesCount,
+      counts: {
+        users: users.length,
+        categories: categories.length,
+        providers: providers.length,
+        services: services.length,
+        orders: orders.length,
+        galleryItems: galleryItems.length
+      }
     };
   }
 };
@@ -2817,12 +3924,14 @@ function validateProfileUpdateInput(input) {
 function isSafeStoredFileUrl(value) {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
-  return /^\/api\/files\/[a-zA-Z0-9_-]+$/.test(trimmed);
+  if (!trimmed || trimmed.includes("..")) return false;
+  return /^\/api\/files\/[a-zA-Z0-9_-]+$/.test(trimmed) || /^\/uploads\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(trimmed);
 }
 function isSafeAvatarUrl(value) {
   if (!value || value.trim() === "") return true;
   const trimmed = value.trim();
   if (trimmed.length > 15e5) return false;
+  if (/^blob:/i.test(trimmed)) return false;
   if (isSafeStoredFileUrl(trimmed)) return true;
   if ((trimmed.startsWith("/src/assets/images/") || trimmed.startsWith("/assets/aistudio/")) && !trimmed.includes("..")) {
     return /^\/(?:src\/assets\/images|assets\/aistudio)\/[a-zA-Z0-9._-]+$/.test(trimmed);
@@ -2885,8 +3994,23 @@ function validateProviderChatMessage(message) {
 }
 
 // server.ts
-var __dirname = path3.dirname(fileURLToPath(import.meta.url));
-var PORT = Number(process.env.PORT) || 3e3;
+function readCliArg(flag) {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === flag && args[i + 1] && !args[i + 1].startsWith("--")) {
+      return args[i + 1];
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
+    }
+  }
+  return void 0;
+}
+var __dirname = path4.dirname(fileURLToPath(import.meta.url));
+var cliPort = Number(readCliArg("--port"));
+var PORT = Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.PORT) || 3e3;
+var HOST = readCliArg("--host") || process.env.HOST || "0.0.0.0";
 var IS_PRODUCTION = process.env.NODE_ENV === "production";
 var SESSION_COOKIE_NAME = "homeexa_session";
 function asyncHandler(fn) {
@@ -2931,7 +4055,6 @@ function setSessionCookie(req, res, token) {
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     "Path=/",
     "HttpOnly",
-    `Max-Age=${30 * 24 * 60 * 60}`,
     isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax"
   ];
   res.setHeader("Set-Cookie", attrs.join("; "));
@@ -2982,8 +4105,26 @@ async function startServer() {
   await repo.init();
   const app = express();
   app.set("trust proxy", 1);
-  app.use(express.json({ limit: "15mb" }));
+  const defaultJsonParser = express.json({ limit: "15mb" });
+  const backupJsonParser = express.json({ limit: "60mb" });
+  app.use((req, res, next) => {
+    if (req.path === "/api/backup/import") {
+      backupJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
   app.use(express.urlencoded({ extended: true, limit: "15mb" }));
+  const publicUploadsDir = ensurePublicUploadsDir();
+  app.use(
+    "/uploads",
+    express.static(publicUploadsDir, {
+      maxAge: "7d",
+      setHeaders: (res) => {
+        res.setHeader("X-Content-Type-Options", "nosniff");
+      }
+    })
+  );
   app.use("/api", (req, res, next) => {
     if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
       if (!isTrustedCookieMutation(req)) {
@@ -3052,12 +4193,13 @@ async function startServer() {
         quote: o.reviewComment ?? "",
         photoUrl: o.reviewPhotoUrl
       }));
+      const seedCompleted = await repo.getSystemMeta("initial_seed_completed");
       res.json({
         categories,
         services: servicesWithLocation,
         providers: activeProviders,
         reviews: completedReviews,
-        galleryItems: galleryItems.length > 0 ? galleryItems : APP_CONFIG.gallery.map((g) => ({ ...g, isWorkDocumentation: false })),
+        galleryItems: seedCompleted === "true" || galleryItems.length > 0 ? galleryItems : APP_CONFIG.gallery.map((g) => ({ ...g, isWorkDocumentation: false })),
         authConfig: {
           hasEnvAdminPasscode: Boolean(
             process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0
@@ -3124,6 +4266,27 @@ async function startServer() {
       const { hash, salt } = hashSecret(String(password));
       const userId = `usr-${crypto4.randomUUID().slice(0, 8)}`;
       const now = (/* @__PURE__ */ new Date()).toISOString();
+      let storedDocumentUrl;
+      if (role === "provider") {
+        const safePreview = sanitizeDocumentPreview(documentPreview);
+        storedDocumentUrl = safePreview;
+        if (safePreview && safePreview.startsWith("data:")) {
+          const savedFile = await saveDataUrlToMediaFile({
+            dataUrl: safePreview,
+            ownerUserId: userId,
+            purpose: "provider_document",
+            accessScope: "restricted",
+            originalName: String(documentName).trim()
+          });
+          if (!savedFile) {
+            res.status(400).json({
+              error: "Dokumen verifikasi gagal dikompresi. Pastikan format PNG/JPG/WEBP/PDF maksimal 3 MB."
+            });
+            return;
+          }
+          storedDocumentUrl = savedFile.url;
+        }
+      }
       const newUser = {
         id: userId,
         username: cleanUsername || void 0,
@@ -3140,20 +4303,6 @@ async function startServer() {
       await repo.createUser(newUser);
       let providerProfile;
       if (role === "provider") {
-        const safePreview = sanitizeDocumentPreview(documentPreview);
-        let storedDocumentUrl = safePreview;
-        if (safePreview && safePreview.startsWith("data:")) {
-          const savedFile = await saveDataUrlToMediaFile({
-            dataUrl: safePreview,
-            ownerUserId: userId,
-            purpose: "provider_document",
-            accessScope: "restricted",
-            originalName: String(documentName).trim()
-          });
-          if (savedFile) {
-            storedDocumentUrl = savedFile.url;
-          }
-        }
         providerProfile = {
           id: `prov-${crypto4.randomUUID().slice(0, 8)}`,
           userId,
@@ -3495,14 +4644,19 @@ async function startServer() {
       if (typeof avatarUrl === "string") {
         const trimmedAvatar = avatarUrl.trim();
         if (trimmedAvatar.startsWith("data:")) {
-          const savedAvatar = await saveDataUrlToMediaFile({
+          const savedAvatar = await saveDataUrlToPublicUpload({
             dataUrl: trimmedAvatar,
             ownerUserId: ctx.user.id,
             purpose: "avatar",
-            accessScope: "public",
             originalName: `avatar-${ctx.user.id}`
           });
-          resolvedAvatarUrl = savedAvatar?.url ?? trimmedAvatar;
+          if (!savedAvatar) {
+            res.status(400).json({
+              error: "Foto profil gagal diproses. Gunakan PNG/JPG/WEBP/GIF maksimal 5 MB."
+            });
+            return;
+          }
+          resolvedAvatarUrl = savedAvatar.url;
         } else {
           resolvedAvatarUrl = trimmedAvatar || void 0;
         }
@@ -3536,7 +4690,10 @@ async function startServer() {
           entityType: "admin",
           entityId: "admin-root",
           summary: `${cleanName} memperbarui profil akun Admin.`,
-          metadata: { emailChanged: isEmailChanging, uploadedAvatar: Boolean(resolvedAvatarUrl?.startsWith("/api/files/")) }
+          metadata: {
+            emailChanged: isEmailChanging,
+            uploadedAvatar: Boolean(resolvedAvatarUrl?.startsWith("/uploads/"))
+          }
         });
         res.json({ user: await repo.getAdminPublicUser() });
         return;
@@ -3584,6 +4741,104 @@ async function startServer() {
         metadata: { emailChanged: isEmailChanging }
       });
       res.json({ user: repo.toPublicUser(user), provider });
+    })
+  );
+  app.put(
+    "/api/account/password",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx) {
+        res.status(401).json({ error: "Silakan masuk terlebih dahulu untuk mengubah kata sandi." });
+        return;
+      }
+      const { currentPassword, newPassword, confirmPassword } = req.body ?? {};
+      const cleanCurrent = String(currentPassword ?? "");
+      const cleanNew = String(newPassword ?? "");
+      const cleanConfirm = String(confirmPassword ?? "");
+      if (cleanNew.length < 6) {
+        res.status(400).json({ error: "Password baru minimal 6 karakter." });
+        return;
+      }
+      if (cleanNew !== cleanConfirm) {
+        res.status(400).json({ error: "Konfirmasi password baru tidak cocok." });
+        return;
+      }
+      const { hash, salt } = hashSecret(cleanNew);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      if (ctx.user.role === "admin") {
+        const [adminCred, adminPublic] = await Promise.all([
+          repo.getAdminCredential(),
+          repo.getAdminPublicUser()
+        ]);
+        const envAdminPass = process.env.ADMIN_PASSCODE?.trim();
+        let currentValid = false;
+        if (adminCred?.passwordUpdatedViaReset) {
+          currentValid = verifySecret(cleanCurrent, adminCred.passwordHash, adminCred.passwordSalt);
+        } else if (envAdminPass && envAdminPass.length > 0) {
+          const a = Buffer.from(cleanCurrent);
+          const b = Buffer.from(envAdminPass);
+          currentValid = a.length === b.length && crypto4.timingSafeEqual(a, b);
+        } else if (adminCred) {
+          currentValid = verifySecret(cleanCurrent, adminCred.passwordHash, adminCred.passwordSalt);
+        } else {
+          currentValid = true;
+        }
+        if (!currentValid) {
+          res.status(401).json({ error: "Password Admin saat ini tidak sesuai." });
+          return;
+        }
+        await repo.upsertAdminCredential({
+          username: adminCred?.username ?? adminPublic.username,
+          email: adminPublic.email,
+          passwordHash: hash,
+          passwordSalt: salt,
+          claimedAt: adminCred?.claimedAt ?? now,
+          passwordUpdatedViaReset: true
+        });
+        await repo.recordActivity({
+          actorUserId: "admin-root",
+          actorRole: "admin",
+          actorName: adminPublic.name,
+          action: "PASSWORD_CHANGE",
+          entityType: "admin",
+          entityId: "admin-root",
+          summary: `${adminPublic.name} memperbarui kata sandi Admin secara lokal.`
+        });
+        res.json({
+          ok: true,
+          user: await repo.getAdminPublicUser(),
+          message: "Password Admin berhasil diperbarui dan tersimpan permanen di database lokal."
+        });
+        return;
+      }
+      const user = await repo.findUserById(ctx.user.id);
+      if (!user) {
+        res.status(404).json({ error: "Akun pengguna tidak ditemukan." });
+        return;
+      }
+      if (user.passwordHash) {
+        if (!cleanCurrent || !verifySecret(cleanCurrent, user.passwordHash, user.passwordSalt ?? "")) {
+          res.status(401).json({ error: "Password saat ini tidak sesuai." });
+          return;
+        }
+      }
+      user.passwordHash = hash;
+      user.passwordSalt = salt;
+      await repo.updateUser(user);
+      await repo.recordActivity({
+        actorUserId: user.id,
+        actorRole: user.role,
+        actorName: user.name,
+        action: "PASSWORD_CHANGE",
+        entityType: "user",
+        entityId: user.id,
+        summary: `${user.name} memperbarui kata sandi akun secara lokal.`
+      });
+      res.json({
+        ok: true,
+        user: repo.toPublicUser(user),
+        message: "Password berhasil disimpan secara permanen di database lokal."
+      });
     })
   );
   app.post(
@@ -3820,7 +5075,13 @@ async function startServer() {
             accessScope: "restricted",
             originalName: provider.documentName
           });
-          provider.documentPreview = savedFile?.url ?? safeRevisionPreview;
+          if (!savedFile) {
+            res.status(400).json({
+              error: "Dokumen revisi gagal diproses. Gunakan gambar atau PDF maksimal 3 MB."
+            });
+            return;
+          }
+          provider.documentPreview = savedFile.url;
         } else {
           provider.documentPreview = safeRevisionPreview;
         }
@@ -4138,14 +5399,19 @@ async function startServer() {
           });
           return;
         }
-        const saved = await saveDataUrlToMediaFile({
+        const saved = await saveDataUrlToPublicUpload({
           dataUrl: sanitized,
           ownerUserId: ctx.user.id,
           purpose: "review_photo",
-          accessScope: "public",
           originalName: `review-${order.id}.jpg`
         });
-        safePhotoUrl = saved?.url ?? sanitized;
+        if (!saved) {
+          res.status(400).json({
+            error: "Foto ulasan gagal disimpan. Pastikan ukuran gambar maksimal 5 MB."
+          });
+          return;
+        }
+        safePhotoUrl = saved.url;
       }
       order.ratingGiven = numRating;
       order.reviewComment = String(comment || "Layanan sangat memuaskan.").trim();
@@ -4230,8 +5496,44 @@ async function startServer() {
         res.status(404).json({ error: "Profil penyedia tidak ditemukan." });
         return;
       }
-      const { displayName, specialty, experienceYears, hourlyRate, serviceArea, bio, available } = req.body ?? {};
+      const {
+        displayName,
+        specialty,
+        experienceYears,
+        hourlyRate,
+        serviceArea,
+        bio,
+        available,
+        avatarUrl
+      } = req.body ?? {};
       const prevArea = provider.serviceArea;
+      let resolvedAvatarUrl;
+      if (typeof avatarUrl === "string") {
+        if (!isSafeAvatarUrl(avatarUrl)) {
+          res.status(400).json({
+            error: "Foto profil harus berupa file gambar PNG, JPG, WEBP, atau GIF maksimal 1,5 MB."
+          });
+          return;
+        }
+        const trimmedAvatar = avatarUrl.trim();
+        if (trimmedAvatar.startsWith("data:")) {
+          const savedAvatar = await saveDataUrlToPublicUpload({
+            dataUrl: trimmedAvatar,
+            ownerUserId: ctx.user.id,
+            purpose: "avatar",
+            originalName: `avatar-${ctx.user.id}`
+          });
+          if (!savedAvatar) {
+            res.status(400).json({
+              error: "Foto profil gagal diproses. Gunakan PNG/JPG/WEBP/GIF maksimal 5 MB."
+            });
+            return;
+          }
+          resolvedAvatarUrl = savedAvatar.url;
+        } else {
+          resolvedAvatarUrl = trimmedAvatar || void 0;
+        }
+      }
       if (displayName) provider.displayName = String(displayName).trim();
       if (specialty) provider.specialty = String(specialty).trim();
       if (experienceYears !== void 0)
@@ -4240,8 +5542,19 @@ async function startServer() {
       if (serviceArea) provider.serviceArea = String(serviceArea).trim();
       if (bio) provider.bio = String(bio).trim();
       if (typeof available === "boolean") provider.available = available;
+      if (typeof avatarUrl === "string") {
+        provider.avatarUrl = resolvedAvatarUrl || "/src/assets/images/provider_portrait_regina_1796803096807.jpg";
+      }
       provider.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       await repo.updateProvider(provider);
+      const ownerUser = await repo.findUserById(ctx.user.id);
+      if (ownerUser) {
+        if (displayName) ownerUser.name = provider.displayName;
+        if (typeof avatarUrl === "string") {
+          ownerUser.avatarUrl = resolvedAvatarUrl;
+        }
+        await repo.updateUser(ownerUser);
+      }
       if (serviceArea && provider.serviceArea !== prevArea) {
         const services = await repo.listServices();
         for (const srv of services) {
@@ -4260,7 +5573,10 @@ async function startServer() {
         entityId: provider.id,
         summary: `${provider.displayName} memperbarui profil layanan (${provider.serviceArea}).`
       });
-      res.json({ provider });
+      res.json({
+        provider,
+        ...ownerUser ? { user: repo.toPublicUser(ownerUser) } : {}
+      });
     })
   );
   app.post(
@@ -4298,14 +5614,21 @@ async function startServer() {
       const customImage = sanitizeImageDataUrl(image);
       let resolvedImage = fallbackImageMap[chosenCat] ?? "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
       if (customImage) {
-        const savedImg = await saveDataUrlToMediaFile({
+        const savedImg = await saveDataUrlToPublicUpload({
           dataUrl: customImage,
           ownerUserId: ctx.user.id,
           purpose: "service_image",
-          accessScope: "public",
           originalName: `service-${String(name).trim().slice(0, 40)}.jpg`
         });
-        resolvedImage = savedImg?.url ?? customImage;
+        if (!savedImg) {
+          res.status(400).json({
+            error: "Foto layanan gagal disimpan. Gunakan gambar PNG/JPG/WEBP maksimal 5 MB."
+          });
+          return;
+        }
+        resolvedImage = savedImg.url;
+      } else if (typeof image === "string" && isSafeAvatarUrl(image) && image.trim().length > 0) {
+        resolvedImage = image.trim();
       }
       const resolvedLocation = String(location || provider.serviceArea || "").trim();
       if (!resolvedLocation) {
@@ -4361,7 +5684,7 @@ async function startServer() {
         res.status(403).json({ error: "Anda tidak berhak mengubah layanan penyedia lain." });
         return;
       }
-      const { active, price, name, description, categoryId, location, unit, durationHours } = req.body ?? {};
+      const { active, price, name, description, categoryId, location, unit, durationHours, image } = req.body ?? {};
       if (typeof active === "boolean") service.active = active;
       if (price !== void 0) service.price = Math.max(25e3, Number(price));
       if (name) service.name = String(name).trim();
@@ -4372,6 +5695,26 @@ async function startServer() {
       }
       if (unit) service.unit = String(unit).trim();
       if (durationHours !== void 0) service.durationHours = Math.max(1, Number(durationHours));
+      if (typeof image === "string" && image.trim().length > 0) {
+        const customImage = sanitizeImageDataUrl(image);
+        if (customImage) {
+          const savedImg = await saveDataUrlToPublicUpload({
+            dataUrl: customImage,
+            ownerUserId: ctx.user.id,
+            purpose: "service_image",
+            originalName: `service-${service.id}.jpg`
+          });
+          if (!savedImg) {
+            res.status(400).json({
+              error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 5 MB."
+            });
+            return;
+          }
+          service.image = savedImg.url;
+        } else if (isSafeAvatarUrl(image)) {
+          service.image = image.trim();
+        }
+      }
       await repo.updateService(service);
       await repo.recordActivity({
         actorUserId: ctx.user.id,
@@ -4457,14 +5800,19 @@ async function startServer() {
           });
           return;
         }
-        const savedProof = await saveDataUrlToMediaFile({
+        const savedProof = await saveDataUrlToPublicUpload({
           dataUrl: safeCompletionProof,
           ownerUserId: ctx.user.id,
           purpose: "completion_proof",
-          accessScope: "public",
           originalName: `proof-${order.id}.jpg`
         });
-        storedProofUrl = savedProof?.url ?? safeCompletionProof;
+        if (!savedProof) {
+          res.status(400).json({
+            error: "Foto bukti kerja gagal disimpan. Pastikan ukuran gambar maksimal 5 MB."
+          });
+          return;
+        }
+        storedProofUrl = savedProof.url;
       }
       const now = (/* @__PURE__ */ new Date()).toISOString();
       order.status = targetStatus;
@@ -4543,12 +5891,22 @@ async function startServer() {
         res.status(403).json({ error: "Akses khusus Admin HomeExa." });
         return;
       }
-      const [allUsers, providers, categories, services, orders, providerChatCounts, storage] = await Promise.all([
+      const [
+        allUsers,
+        providers,
+        categories,
+        services,
+        orders,
+        galleryItems,
+        providerChatCounts,
+        storage
+      ] = await Promise.all([
         repo.listUsers(),
         repo.listProviders(),
         repo.listCategories(false),
         repo.listServices(),
         repo.listOrders(),
+        repo.listGalleryItems(),
         repo.getProviderChatCountsMap(),
         repo.getStorageSummary()
       ]);
@@ -4560,6 +5918,7 @@ async function startServer() {
         categories,
         services,
         orders,
+        galleryItems,
         report,
         providerChatCounts,
         storage
@@ -4574,16 +5933,138 @@ async function startServer() {
         res.status(403).json({ error: "Akses khusus Admin HomeExa." });
         return;
       }
-      const [logs, storage] = await Promise.all([
+      const [activityResult, storage, mediaFiles] = await Promise.all([
         repo.listActivityLogs({
           role: typeof req.query.role === "string" ? req.query.role : void 0,
           action: typeof req.query.action === "string" ? req.query.action : void 0,
           query: typeof req.query.q === "string" ? req.query.q : void 0,
-          limit: typeof req.query.limit === "string" ? Number(req.query.limit) : 150
+          limit: typeof req.query.limit === "string" ? Number(req.query.limit) : 80,
+          offset: typeof req.query.offset === "string" ? Number(req.query.offset) : 0
         }),
-        repo.getStorageSummary()
+        repo.getStorageSummary(),
+        listMediaFilesMetadata(150, 0)
       ]);
-      res.json({ logs, storage });
+      res.json({
+        logs: activityResult.logs,
+        total: activityResult.total,
+        hasMore: activityResult.hasMore,
+        storage,
+        mediaFiles
+      });
+    })
+  );
+  app.post(
+    "/api/admin/database/test",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin HomeExa." });
+        return;
+      }
+      const result = await db.ping();
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_DB_TEST",
+        entityType: "database",
+        entityId: result.dialect,
+        summary: result.ok ? `${ctx.user.name} menguji koneksi ${result.mode} (${result.latencyMs} ms).` : `${ctx.user.name} menguji koneksi database dan menemukan kendala.`,
+        metadata: {
+          ok: result.ok,
+          externalConnected: result.externalConnected,
+          sslEnabled: result.sslEnabled,
+          latencyMs: result.latencyMs
+        }
+      });
+      res.json(result);
+    })
+  );
+  app.get(
+    "/api/backup/export",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx) {
+        res.status(401).json({ error: "Silakan masuk terlebih dahulu untuk mengekspor backup data." });
+        return;
+      }
+      const snapshot = await repo.exportMarketplaceSnapshot({
+        includeRestrictedMedia: ctx.user.role === "admin"
+      });
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: ctx.user.role,
+        actorName: ctx.user.name,
+        action: "BACKUP_EXPORT",
+        entityType: "database",
+        entityId: "snapshot",
+        summary: `${ctx.user.name} mengekspor file backup lengkap JSON beserta aset gambar.`,
+        metadata: snapshot.counts
+      });
+      const dateStamp = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="homeexa-backup-${dateStamp}.json"`
+      );
+      res.send(JSON.stringify(snapshot, null, 2));
+    })
+  );
+  app.post(
+    "/api/backup/import",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx) {
+        res.status(401).json({ error: "Silakan masuk terlebih dahulu untuk memulihkan backup data." });
+        return;
+      }
+      try {
+        const result = await repo.importMarketplaceBackup(req.body, {
+          userId: ctx.user.id,
+          role: ctx.user.role,
+          name: ctx.user.name
+        });
+        res.json({
+          ok: true,
+          ...result,
+          message: `Backup berhasil dipulihkan ke database lokal (${result.restoredImagesCount} gambar dipulihkan ke public/uploads).`
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Gagal memulihkan file backup JSON.";
+        if (msg.includes("Format file") || msg.includes("Struktur") || msg.includes("File backup tidak lengkap")) {
+          res.status(400).json({ error: msg });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+  app.get(
+    "/api/admin/backup/export",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin HomeExa." });
+        return;
+      }
+      const snapshot = await repo.exportMarketplaceSnapshot({ includeRestrictedMedia: true });
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_BACKUP_EXPORT",
+        entityType: "database",
+        entityId: "snapshot",
+        summary: `${ctx.user.name} mengunduh cadangan snapshot database HomeExa.`,
+        metadata: snapshot.counts
+      });
+      const dateStamp = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="homeexa-backup-${dateStamp}.json"`
+      );
+      res.send(JSON.stringify(snapshot, null, 2));
     })
   );
   app.patch(
@@ -4680,6 +6161,295 @@ async function startServer() {
         summary: `${ctx.user.name} memperbarui kategori "${category.name}" (${category.active ? "Aktif" : "Nonaktif"}).`
       });
       res.json({ category });
+    })
+  );
+  app.post(
+    "/api/admin/services",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const { name, categoryId, providerId, location, price, unit, durationHours, description, image } = req.body ?? {};
+      if (!name || !categoryId || !price || !description) {
+        res.status(400).json({ error: "Nama layanan, kategori, tarif, dan deskripsi wajib diisi." });
+        return;
+      }
+      const category = await repo.findCategoryById(String(categoryId));
+      if (!category) {
+        res.status(400).json({ error: "Kategori layanan tidak ditemukan." });
+        return;
+      }
+      let resolvedProviderId;
+      let resolvedLocation = String(location ?? "").trim();
+      if (providerId && String(providerId).trim()) {
+        const prov = await repo.findProviderById(String(providerId).trim());
+        if (!prov) {
+          res.status(400).json({ error: "Mitra penyedia yang dipilih tidak ditemukan." });
+          return;
+        }
+        resolvedProviderId = prov.id;
+        if (!resolvedLocation) {
+          resolvedLocation = prov.serviceArea;
+        }
+      }
+      if (!resolvedLocation) {
+        resolvedLocation = "Jabodetabek";
+      }
+      const fallbackImageMap = {
+        "home-cleaning": "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
+        "ac-maintenance": "/assets/aistudio/gambar_2_8c3bc53d.jpeg",
+        "balcony-garden": "/assets/aistudio/gambar_6_ed9639c9.jpeg",
+        "ironing-laundry": "/assets/aistudio/gambar_3_e825938a.jpeg"
+      };
+      let resolvedImage = fallbackImageMap[category.id] ?? "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
+      const customImage = sanitizeImageDataUrl(image);
+      if (customImage) {
+        const savedImg = await saveDataUrlToPublicUpload({
+          dataUrl: customImage,
+          ownerUserId: ctx.user.id,
+          purpose: "service_image",
+          originalName: `service-${String(name).trim().slice(0, 40)}.jpg`
+        });
+        if (!savedImg) {
+          res.status(400).json({
+            error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 5 MB."
+          });
+          return;
+        }
+        resolvedImage = savedImg.url;
+      } else if (typeof image === "string" && isSafeAvatarUrl(image) && image.trim().length > 0) {
+        resolvedImage = image.trim();
+      }
+      const service = {
+        id: `srv-${crypto4.randomUUID().slice(0, 8)}`,
+        categoryId: category.id,
+        providerId: resolvedProviderId,
+        location: resolvedLocation,
+        name: String(name).trim(),
+        price: Math.max(25e3, Number(price)),
+        unit: String(unit || "jam").trim(),
+        durationHours: Math.max(1, Number(durationHours) || 2),
+        rating: 5,
+        reviewCount: 0,
+        description: String(description).trim(),
+        image: resolvedImage,
+        active: true,
+        addOns: []
+      };
+      await repo.createService(service);
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_SERVICE_CREATE",
+        entityType: "service",
+        entityId: service.id,
+        summary: `${ctx.user.name} menambahkan paket layanan katalog "${service.name}".`
+      });
+      res.status(201).json({ service });
+    })
+  );
+  app.patch(
+    "/api/admin/services/:id",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const service = await repo.findServiceById(req.params.id);
+      if (!service) {
+        res.status(404).json({ error: "Layanan tidak ditemukan." });
+        return;
+      }
+      const {
+        name,
+        categoryId,
+        providerId,
+        location,
+        price,
+        unit,
+        durationHours,
+        description,
+        active,
+        image
+      } = req.body ?? {};
+      if (typeof active === "boolean") service.active = active;
+      if (name && String(name).trim()) service.name = String(name).trim();
+      if (description && String(description).trim()) service.description = String(description).trim();
+      if (categoryId) {
+        const cat = await repo.findCategoryById(String(categoryId));
+        if (!cat) {
+          res.status(400).json({ error: "Kategori layanan tidak ditemukan." });
+          return;
+        }
+        service.categoryId = cat.id;
+      }
+      if (providerId !== void 0) {
+        const cleanProvId = String(providerId ?? "").trim();
+        if (!cleanProvId) {
+          service.providerId = void 0;
+        } else {
+          const prov = await repo.findProviderById(cleanProvId);
+          if (!prov) {
+            res.status(400).json({ error: "Mitra penyedia tidak ditemukan." });
+            return;
+          }
+          service.providerId = prov.id;
+        }
+      }
+      if (location !== void 0 && String(location).trim()) {
+        service.location = String(location).trim();
+      }
+      if (price !== void 0) service.price = Math.max(25e3, Number(price));
+      if (unit && String(unit).trim()) service.unit = String(unit).trim();
+      if (durationHours !== void 0) service.durationHours = Math.max(1, Number(durationHours));
+      if (typeof image === "string" && image.trim().length > 0) {
+        const customImage = sanitizeImageDataUrl(image);
+        if (customImage) {
+          const savedImg = await saveDataUrlToPublicUpload({
+            dataUrl: customImage,
+            ownerUserId: ctx.user.id,
+            purpose: "service_image",
+            originalName: `service-${service.id}.jpg`
+          });
+          if (!savedImg) {
+            res.status(400).json({
+              error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 5 MB."
+            });
+            return;
+          }
+          service.image = savedImg.url;
+        } else if (isSafeAvatarUrl(image)) {
+          service.image = image.trim();
+        }
+      }
+      await repo.updateService(service);
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_SERVICE_UPDATE",
+        entityType: "service",
+        entityId: service.id,
+        summary: `${ctx.user.name} memperbarui layanan katalog "${service.name}".`
+      });
+      res.json({ service });
+    })
+  );
+  app.delete(
+    "/api/admin/services/:id",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const service = await repo.findServiceById(req.params.id);
+      if (!service) {
+        res.status(404).json({ error: "Layanan tidak ditemukan." });
+        return;
+      }
+      await repo.deleteService(service.id);
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_SERVICE_DELETE",
+        entityType: "service",
+        entityId: service.id,
+        summary: `${ctx.user.name} menghapus paket layanan "${service.name}" dari katalog.`
+      });
+      res.json({ ok: true, id: service.id });
+    })
+  );
+  app.post(
+    "/api/admin/gallery",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const { title, categoryId, category, caption, image, providerName, serviceName } = req.body ?? {};
+      if (!title || !caption || !image) {
+        res.status(400).json({ error: "Judul, keterangan, dan foto galeri wajib diisi." });
+        return;
+      }
+      let resolvedImage = "";
+      const customImage = sanitizeImageDataUrl(image);
+      if (customImage) {
+        const savedImg = await saveDataUrlToPublicUpload({
+          dataUrl: customImage,
+          ownerUserId: ctx.user.id,
+          purpose: "gallery",
+          originalName: `gallery-${String(title).trim().slice(0, 40)}.jpg`
+        });
+        if (!savedImg) {
+          res.status(400).json({
+            error: "Foto galeri gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 5 MB."
+          });
+          return;
+        }
+        resolvedImage = savedImg.url;
+      } else if (typeof image === "string" && isSafeAvatarUrl(image) && image.trim().length > 0) {
+        resolvedImage = image.trim();
+      } else {
+        res.status(400).json({ error: "Format foto galeri tidak valid." });
+        return;
+      }
+      const catObj = categoryId ? await repo.findCategoryById(String(categoryId)) : null;
+      const item = {
+        id: `gal-${crypto4.randomUUID().slice(0, 8)}`,
+        title: String(title).trim(),
+        category: String(category || catObj?.name || "Dokumentasi Layanan").trim(),
+        categoryId: catObj?.id ?? (categoryId ? String(categoryId) : void 0),
+        caption: String(caption).trim(),
+        image: resolvedImage,
+        providerName: providerName ? String(providerName).trim() : void 0,
+        serviceName: serviceName ? String(serviceName).trim() : void 0,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        isWorkDocumentation: true
+      };
+      await repo.addGalleryItem(item);
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_GALLERY_CREATE",
+        entityType: "gallery",
+        entityId: item.id,
+        summary: `${ctx.user.name} menambahkan foto galeri "${item.title}".`
+      });
+      res.status(201).json({ item });
+    })
+  );
+  app.delete(
+    "/api/admin/gallery/:id",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const existing = await repo.findGalleryItemById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: "Foto galeri tidak ditemukan." });
+        return;
+      }
+      await repo.deleteGalleryItem(existing.id);
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_GALLERY_DELETE",
+        entityType: "gallery",
+        entityId: existing.id,
+        summary: `${ctx.user.name} menghapus foto galeri "${existing.title}".`
+      });
+      res.json({ ok: true, id: existing.id });
     })
   );
   app.patch(
@@ -4990,19 +6760,26 @@ Pelanggan: ${String(message).trim()}` : String(message).trim();
       }
     })
   );
+  const httpServer = http.createServer(app);
+  let viteServer = null;
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR === "false" ? { server: httpServer } : false
+      },
       appType: "spa"
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
-    const distPath = path3.resolve(__dirname, "dist");
-    if (fs3.existsSync(distPath)) {
+    const distPath = path4.resolve(__dirname, "dist");
+    if (fs4.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
-        res.sendFile(path3.join(distPath, "index.html"));
+        res.sendFile(path4.join(distPath, "index.html"));
       });
     }
   }
@@ -5031,11 +6808,38 @@ Pelanggan: ${String(message).trim()}` : String(message).trim();
       next();
     }
   );
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`${APP_CONFIG.brandName} server running on http://0.0.0.0:${PORT}`);
+  let isShuttingDown = false;
+  const shutdown = async (signal) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[HomeExa] Received ${signal}, shutting down cleanly...`);
+    try {
+      if (viteServer) {
+        await viteServer.close();
+      }
+      await new Promise((resolve) => {
+        httpServer.close(() => resolve());
+        setTimeout(resolve, 2e3).unref();
+      });
+      await db.close();
+    } catch (err) {
+      console.error("[HomeExa] Error during shutdown:", err);
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.once("SIGINT", () => void shutdown("SIGINT"));
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  httpServer.on("error", (err) => {
+    console.error(`[HomeExa] HTTP server error on ${HOST}:${PORT}:`, err);
+    void db.close().finally(() => process.exit(1));
+  });
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`${APP_CONFIG.brandName} server running on http://${HOST}:${PORT}`);
   });
 }
-startServer().catch((err) => {
+startServer().catch(async (err) => {
   console.error("Failed to start server:", err);
+  await db.close().catch(() => void 0);
   process.exit(1);
 });

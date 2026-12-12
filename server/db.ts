@@ -691,6 +691,11 @@ const SQLITE_SCHEMA_STATEMENTS: string[] = [
     metadata_json TEXT,
     created_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS system_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_provider ON orders(provider_id)`,
@@ -884,6 +889,11 @@ const POSTGRES_SCHEMA_STATEMENTS: string[] = [
     summary TEXT NOT NULL,
     metadata_json TEXT,
     created_at VARCHAR(64) NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS system_meta (
+    meta_key VARCHAR(120) PRIMARY KEY,
+    meta_value TEXT NOT NULL,
+    updated_at VARCHAR(64) NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id)`,
@@ -1083,6 +1093,11 @@ const MYSQL_SCHEMA_STATEMENTS: string[] = [
     metadata_json MEDIUMTEXT,
     created_at VARCHAR(64) NOT NULL,
     INDEX idx_activity_created (created_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  `CREATE TABLE IF NOT EXISTS system_meta (
+    meta_key VARCHAR(120) PRIMARY KEY,
+    meta_value TEXT NOT NULL,
+    updated_at VARCHAR(64) NOT NULL
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 ];
 

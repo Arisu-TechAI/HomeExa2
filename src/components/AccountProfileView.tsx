@@ -32,6 +32,7 @@ import {
   formatRemainingCooldown,
   validateProfileUpdateInput,
 } from "../utils/marketplaceRules";
+import { BackupRestoreCard } from "./BackupRestoreCard";
 import { SafeImage } from "./SafeImage";
 
 interface AccountProfileViewProps {
@@ -41,6 +42,7 @@ interface AccountProfileViewProps {
   onBackToHome: () => void;
   onOpenRoleWorkspace: () => void;
   onProfileUpdated: (payload: { user: PublicUser; provider?: ProviderProfile }) => void;
+  onDataRestored?: () => Promise<void> | void;
   onLogout: () => void;
 }
 
@@ -67,6 +69,7 @@ export function AccountProfileView({
   onBackToHome,
   onOpenRoleWorkspace,
   onProfileUpdated,
+  onDataRestored,
   onLogout,
 }: AccountProfileViewProps) {
   const effectiveAvatar = user.avatarUrl || provider?.avatarUrl || "";
@@ -816,6 +819,11 @@ export function AccountProfileView({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Backup & Restore Data Section */}
+      <div className="mt-6">
+        <BackupRestoreCard onRestored={onDataRestored} />
       </div>
     </section>
   );

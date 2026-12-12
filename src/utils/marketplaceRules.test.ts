@@ -229,6 +229,9 @@ test("validateProfileUpdateInput checks required profile fields and safe avatars
   assert.equal(isSafeAvatarUrl("data:image/jpeg;base64,/9j/4AAQSkZJRg=="), true);
   assert.equal(isSafeAvatarUrl("/assets/aistudio/Gambar_1_090f4dfa.jpeg"), true);
   assert.equal(isSafeAvatarUrl("/api/files/file-abc123def456"), true);
+  assert.equal(isSafeAvatarUrl("/uploads/avatar-abc123def456.jpg"), true);
+  assert.equal(isSafeAvatarUrl("/uploads/../etc/passwd"), false);
+  assert.equal(isSafeAvatarUrl("blob:http://localhost:3000/1234-5678"), false);
   assert.equal(isSafeAvatarUrl("/api/files/../etc/passwd"), false);
   assert.equal(isSafeAvatarUrl("data:image/svg+xml;base64,PHN2Zz4="), false);
   assert.equal(isSafeAvatarUrl("javascript:alert(1)"), false);

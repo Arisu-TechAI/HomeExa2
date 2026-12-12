@@ -290,13 +290,18 @@ export function validateProfileUpdateInput(input: ProfileUpdateValidationInput):
 export function isSafeStoredFileUrl(value: unknown): boolean {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
-  return /^\/api\/files\/[a-zA-Z0-9_-]+$/.test(trimmed);
+  if (!trimmed || trimmed.includes("..")) return false;
+  return (
+    /^\/api\/files\/[a-zA-Z0-9_-]+$/.test(trimmed) ||
+    /^\/uploads\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(trimmed)
+  );
 }
 
 export function isSafeAvatarUrl(value: string | undefined): boolean {
   if (!value || value.trim() === "") return true;
   const trimmed = value.trim();
   if (trimmed.length > 1_500_000) return false;
+  if (/^blob:/i.test(trimmed)) return false;
   if (isSafeStoredFileUrl(trimmed)) return true;
   if (
     (trimmed.startsWith("/src/assets/images/") || trimmed.startsWith("/assets/aistudio/")) &&

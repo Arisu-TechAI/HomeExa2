@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   ClipboardList,
   Database,
-  Download,
   FileArchive,
   FileCheck2,
   FolderKanban,
@@ -44,7 +43,7 @@ import type {
   ServiceCategory,
   StorageSummary,
 } from "../types/marketplace";
-import { apiRequest, getApiAuthToken } from "../utils/apiClient";
+import { apiRequest } from "../utils/apiClient";
 import { prepareCompressedImageUpload } from "../utils/fileUpload";
 import {
   filterProvidersByVerification,
@@ -52,6 +51,7 @@ import {
   getOrderStatusLabel,
   type ProviderVerificationFilter,
 } from "../utils/marketplaceRules";
+import { BackupRestoreCard } from "./BackupRestoreCard";
 import { ProviderAdminChatPanel } from "./ProviderAdminChatPanel";
 import { SafeImage } from "./SafeImage";
 import { SecureDocumentPreview } from "./SecureDocumentPreview";
@@ -70,9 +70,10 @@ interface AdminOverviewData {
 
 interface AdminWorkspaceProps {
   onMarketplaceMutated: () => Promise<void>;
+  onDataRestored?: () => Promise<void> | void;
 }
 
-export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
+export function AdminWorkspace({ onMarketplaceMutated, onDataRestored }: AdminWorkspaceProps) {
   const [data, setData] = useState<AdminOverviewData | null>(null);
   const [menu, setMenu] = useState<
     "provider" | "customer" | "layanan" | "pesanan" | "laporan" | "aktivitas"
@@ -134,7 +135,6 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
   const [loadingMoreLogs, setLoadingMoreLogs] = useState(false);
   const [dbHealth, setDbHealth] = useState<DatabaseHealthCheckResult | null>(null);
   const [testingDb, setTestingDb] = useState(false);
-  const [exportingBackup, setExportingBackup] = useState(false);
   const [showEnvGuide, setShowEnvGuide] = useState(false);
 
   const loadOverview = useCallback(async () => {
@@ -207,43 +207,6 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
       setError(err instanceof Error ? err.message : "Gagal menguji koneksi database.");
     } finally {
       setTestingDb(false);
-    }
-  };
-
-  const handleExportBackup = async () => {
-    setExportingBackup(true);
-    setError(null);
-    setStatusMsg(null);
-    try {
-      const token = getApiAuthToken();
-      const headers: Record<string, string> = {};
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
-      }
-      const response = await fetch("/api/admin/backup/export", {
-        method: "GET",
-        headers,
-        credentials: "include",
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error || "Gagal mengunduh cadangan database.");
-      }
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = `homeexa-backup-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      URL.revokeObjectURL(url);
-      setStatusMsg("Snapshot cadangan database JSON berhasil diunduh.");
-      await loadActivityLogs(activityRoleFilter, activityQuery, 0, false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Gagal mengekspor cadangan database.");
-    } finally {
-      setExportingBackup(false);
     }
   };
 
@@ -581,6 +544,14 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
             <RefreshCw className={`h-3.5 w-3.5 ${loading || loadingLogs ? "animate-spin" : ""}`} />
             Muat Ulang
           </button>
+          <button
+            type="button"
+            onClick={() => setMenu("aktivitas")}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#6cddff] bg-[#F2FBFF] px-3 py-2 text-xs font-bold text-slate-900 hover:bg-[#DCF4FF] whitespace-nowrap shrink-0"
+          >
+            <Database className="h-3.5 w-3.5 text-[#008AC4]" />
+            Backup &amp; Restore
+          </button>
 
         {/* Flowchart 5: 5 Menu Kelola */}
         <div className="flex flex-wrap gap-1 rounded-xl bg-slate-100 p-1">
@@ -701,7 +672,7 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
             )}
             <span className="relative z-10 inline-flex items-center gap-1.5">
               <History className="h-3.5 w-3.5" />
-              Log Aktivitas
+              Backup &amp; Log
             </span>
           </button>
         </div>
@@ -1491,12 +1462,26 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
             </div>
           )}
 
-          {/* Server Eksternal Diagnostics & Backup Export */}
+          {/* Backup & Restore Data JSON */}
+          <BackupRestoreCard
+            exportEndpoint="/api/admin/backup/export"
+            onRestored={async () => {
+              await loadOverview();
+              await loadActivityLogs(activityRoleFilter, activityQuery, 0, false);
+              if (onDataRestored) {
+                await onDataRestored();
+              } else {
+                await onMarketplaceMutated();
+              }
+            }}
+          />
+
+          {/* Server Eksternal Diagnostics */}
           <div className="rounded-2xl border border-slate-200 bg-white p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-slate-950">
-                  Koneksi Server Eksternal &amp; Cadangan Data
+                  Koneksi Server Eksternal &amp; Uji Database
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-600">
                   {dbHealth ? (
@@ -1506,7 +1491,7 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
                       {new Date(dbHealth.checkedAt).toLocaleTimeString("id-ID")}
                     </span>
                   ) : (
-                    "Uji latensi koneksi database aktif atau unduh snapshot penuh dalam format JSON."
+                    "Uji latensi koneksi database lokal/eksternal atau lihat panduan migrasi server."
                   )}
                 </p>
               </div>
@@ -1520,15 +1505,6 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
                 >
                   <Activity className={`h-3.5 w-3.5 text-[#008AC4] ${testingDb ? "animate-pulse" : ""}`} />
                   <span>{testingDb ? "Menguji..." : "Uji Koneksi DB"}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={exportingBackup}
-                  onClick={() => void handleExportBackup()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#00B4F0] px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-[#38C9FF] disabled:opacity-60 whitespace-nowrap shrink-0"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{exportingBackup ? "Menyiapkan..." : "Unduh Cadangan JSON"}</span>
                 </button>
                 <button
                   type="button"

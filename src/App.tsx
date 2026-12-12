@@ -172,7 +172,7 @@ export default function App() {
       setServices(data.services);
       setProviders(data.providers);
       setDynamicReviews(data.reviews);
-      if (Array.isArray(data.galleryItems) && data.galleryItems.length > 0) {
+      if (Array.isArray(data.galleryItems)) {
         setGalleryItems(data.galleryItems);
       }
       setAuthConfig(data.authConfig);
@@ -191,6 +191,28 @@ export default function App() {
       // Ignore if not customer
     }
   }, []);
+
+  const refreshAllAppData = useCallback(async () => {
+    await loadBootstrap();
+    try {
+      const res = await apiRequest<{
+        token: string;
+        user: PublicUser;
+        provider?: ProviderProfile;
+        notifications?: OrderNotification[];
+      }>("/api/auth/me");
+      setApiAuthToken(res.token);
+      setAuthToken(res.token);
+      setCurrentUser(res.user);
+      setCurrentProvider(res.provider ?? null);
+      setNotifications(res.notifications ?? []);
+      if (res.user.role === "customer") {
+        await loadCustomerOrders(res.token);
+      }
+    } catch {
+      // Keep active session if reload check temporarily unavailable
+    }
+  }, [loadBootstrap, loadCustomerOrders]);
 
   useEffect(() => {
     let cancelled = false;
@@ -417,6 +439,7 @@ export default function App() {
                 void loadBootstrap();
               }
             }}
+            onDataRestored={refreshAllAppData}
             onBackToHome={() => setActiveView("marketplace")}
             onOpenRoleWorkspace={() => {
               if (currentUser.role === "admin") {
@@ -463,7 +486,10 @@ export default function App() {
             onBackToHome={() => setActiveView("marketplace")}
           />
         ) : activeView === "admin_workspace" && currentUser?.role === "admin" ? (
-          <AdminWorkspace onMarketplaceMutated={loadBootstrap} />
+          <AdminWorkspace
+            onMarketplaceMutated={loadBootstrap}
+            onDataRestored={refreshAllAppData}
+          />
         ) : (
           <>
             {/* Hero Section — Balanced 2-Column Split matching Reference Design */}

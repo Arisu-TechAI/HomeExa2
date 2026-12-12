@@ -17,7 +17,16 @@ import type {
   UserRole,
 } from "../src/types/marketplace.js";
 import { db, type SqlExecutor } from "./db.js";
-import { listMediaFilesMetadata, saveDataUrlToMediaFile } from "./mediaStore.js";
+import {
+  collectAllMediaRowsForBackup,
+  collectEmbeddedPublicImages,
+  listMediaFilesMetadata,
+  restorePublicImageFromBase64,
+  saveDataUrlToMediaFile,
+  saveDataUrlToPublicUpload,
+  type EmbeddedBackupImage,
+  type EmbeddedBackupMediaRow,
+} from "./mediaStore.js";
 import { hashSecret, type SessionRecord, type StoreState, type StoredUser } from "./crypto.js";
 
 export interface AdminCredentialRecord {
@@ -527,13 +536,16 @@ class MarketplaceRepository {
     const userCount = Number(existingUsers[0]?.cnt ?? 0);
 
     if (catCount > 0 || userCount > 0) {
-      await this.syncLegacyBaselineData();
       const info = db.getInfo();
       const directExecutor: SqlExecutor = {
         dialect: info.dialect,
         query: (sql, params) => db.query(sql, params),
         execute: (sql, params) => db.execute(sql, params),
       };
+      const seedMarker = await this.getSystemMeta("initial_seed_completed", directExecutor);
+      if (!seedMarker) {
+        await this.setSystemMeta("initial_seed_completed", "true", directExecutor);
+      }
       await this.recordActivity(
         {
           actorUserId: "system",
@@ -581,12 +593,11 @@ class MarketplaceRepository {
       for (const user of sourceState!.users) {
         let avatarUrl = user.avatarUrl ?? null;
         if (avatarUrl && avatarUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: avatarUrl,
               ownerUserId: user.id,
               purpose: "avatar",
-              accessScope: "public",
               originalName: `avatar-${user.id}`,
             },
             tx,
@@ -638,12 +649,11 @@ class MarketplaceRepository {
         const ap = sourceState!.adminProfile;
         let avatarUrl = ap.avatarUrl ?? null;
         if (avatarUrl && avatarUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: avatarUrl,
               ownerUserId: "admin-root",
               purpose: "avatar",
-              accessScope: "public",
               originalName: "avatar-admin",
             },
             tx,
@@ -678,12 +688,11 @@ class MarketplaceRepository {
       for (const prov of sourceState!.providers) {
         let avatarUrl = prov.avatarUrl;
         if (avatarUrl && avatarUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: avatarUrl,
               ownerUserId: prov.userId,
               purpose: "avatar",
-              accessScope: "public",
               originalName: `provider-avatar-${prov.id}`,
             },
             tx,
@@ -739,12 +748,11 @@ class MarketplaceRepository {
       for (const srv of sourceState!.services) {
         let srvImage = srv.image;
         if (srvImage && srvImage.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: srvImage,
               ownerUserId: "system",
               purpose: "service_image",
-              accessScope: "public",
               originalName: `service-${srv.id}`,
             },
             tx,
@@ -778,12 +786,11 @@ class MarketplaceRepository {
       for (const order of sourceState!.orders) {
         let proofUrl = order.completionProofUrl ?? null;
         if (proofUrl && proofUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: proofUrl,
               ownerUserId: order.providerId,
               purpose: "completion_proof",
-              accessScope: "public",
               originalName: `proof-${order.id}`,
             },
             tx,
@@ -793,12 +800,11 @@ class MarketplaceRepository {
 
         let reviewPhotoUrl = order.reviewPhotoUrl ?? null;
         if (reviewPhotoUrl && reviewPhotoUrl.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: reviewPhotoUrl,
               ownerUserId: order.customerId,
               purpose: "review_photo",
-              accessScope: "public",
               originalName: `review-${order.id}`,
             },
             tx,
@@ -891,12 +897,11 @@ class MarketplaceRepository {
       for (const gal of sourceState!.galleryItems ?? []) {
         let galImg = gal.image;
         if (galImg && galImg.startsWith("data:")) {
-          const saved = await saveDataUrlToMediaFile(
+          const saved = await saveDataUrlToPublicUpload(
             {
               dataUrl: galImg,
               ownerUserId: "system",
               purpose: "gallery",
-              accessScope: "public",
               originalName: `gallery-${gal.id}`,
             },
             tx,
@@ -951,6 +956,8 @@ class MarketplaceRepository {
         }
       }
 
+      await this.setSystemMeta("initial_seed_completed", "true", tx);
+
       await this.recordActivity(
         {
           actorUserId: "system",
@@ -974,117 +981,29 @@ class MarketplaceRepository {
     });
   }
 
-  private async syncLegacyBaselineData(): Promise<void> {
-    const legacyReviewCounts = new Set([312, 248, 164, 195]);
-    const [serviceRows, providerRows, orderRows, galleryCountRows] = await Promise.all([
-      db.query<Record<string, unknown>>(`SELECT * FROM services`),
-      db.query<Record<string, unknown>>(`SELECT id, service_area FROM providers`),
-      db.query<Record<string, unknown>>(
-        `SELECT id, status, completion_proof_url, completion_note, completed_at, updated_at FROM orders WHERE id = $1`,
-        ["HX-2026-1041"],
-      ),
-      db.query<{ cnt: number | string }>(`SELECT COUNT(*) AS cnt FROM gallery_items`),
-    ]);
-
-    const providerAreaById = new Map<string, string>(
-      providerRows.map((p) => [String(p.id), String(p.service_area ?? "")]),
+  async getSystemMeta(key: string, executor?: SqlExecutor): Promise<string | null> {
+    const runner = executor ?? db;
+    const rows = await runner.query<{ meta_value: string }>(
+      `SELECT meta_value FROM system_meta WHERE meta_key = $1`,
+      [key],
     );
-    const configProductsById = new Map(APP_CONFIG.products.map((p) => [p.id, p]));
+    return rows[0]?.meta_value !== undefined ? String(rows[0].meta_value) : null;
+  }
 
-    for (const row of serviceRows) {
-      const id = String(row.id);
-      const cfgProd = configProductsById.get(id);
-      if (!cfgProd) continue;
-
-      const currentReviewCount = Number(row.review_count ?? 0);
-      const currentProviderId = row.provider_id ? String(row.provider_id) : "";
-      const currentLocation = row.location ? String(row.location).trim() : "";
-
-      const nextReviewCount = legacyReviewCounts.has(currentReviewCount)
-        ? cfgProd.reviewCount
-        : currentReviewCount;
-      const nextProviderId = currentProviderId || cfgProd.providerId || null;
-      const nextLocation =
-        currentLocation ||
-        (nextProviderId ? providerAreaById.get(nextProviderId) : "") ||
-        cfgProd.location;
-
-      if (
-        nextReviewCount !== currentReviewCount ||
-        (nextProviderId ?? "") !== currentProviderId ||
-        nextLocation !== currentLocation
-      ) {
-        await db.execute(
-          `UPDATE services SET review_count = $1, provider_id = $2, location = $3 WHERE id = $4`,
-          [nextReviewCount, nextProviderId, nextLocation, id],
-        );
-      }
-    }
-
-    const seedOrder = orderRows[0];
-    if (
-      seedOrder &&
-      String(seedOrder.status) === "completed" &&
-      !seedOrder.completion_proof_url
-    ) {
-      const completedAt = String(
-        seedOrder.completed_at || seedOrder.updated_at || new Date().toISOString(),
+  async setSystemMeta(key: string, value: string, executor?: SqlExecutor): Promise<void> {
+    const runner = executor ?? db;
+    const now = new Date().toISOString();
+    const existing = await this.getSystemMeta(key, executor);
+    if (existing !== null) {
+      await runner.execute(
+        `UPDATE system_meta SET meta_value = $1, updated_at = $2 WHERE meta_key = $3`,
+        [value, now, key],
       );
-      await db.execute(
-        `UPDATE orders
-         SET completion_proof_url = $1, completion_note = $2, completed_at = $3
-         WHERE id = $4`,
-        [
-          "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
-          "Area ruang keluarga, kaca jendela, dan balkon selesai dibersihkan menyeluruh.",
-          completedAt,
-          "HX-2026-1041",
-        ],
+    } else {
+      await runner.execute(
+        `INSERT INTO system_meta (meta_key, meta_value, updated_at) VALUES ($1, $2, $3)`,
+        [key, value, now],
       );
-    }
-
-    const galleryCount = Number(galleryCountRows[0]?.cnt ?? 0);
-    if (galleryCount === 0) {
-      const now = new Date().toISOString();
-      const defaultGallery: GalleryDocumentationItem[] = [
-        {
-          id: "gal-doc-HX-2026-1041",
-          title: "Signature Home Cleaning · Regina Putri",
-          category: "Home Cleaning",
-          categoryId: "home-cleaning",
-          caption: "Area ruang keluarga, kaca jendela, dan balkon selesai dibersihkan menyeluruh.",
-          image: "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
-          providerName: "Regina Putri",
-          serviceName: "Signature Home Cleaning",
-          createdAt: now,
-          isWorkDocumentation: true,
-        },
-        ...APP_CONFIG.gallery.map((item) => ({
-          ...item,
-          isWorkDocumentation: false,
-          createdAt: now,
-        })),
-      ];
-      for (const gal of defaultGallery) {
-        await db.execute(
-          `INSERT INTO gallery_items (
-            id, title, category, category_id, caption, image, provider_name, service_name,
-            created_at, is_work_documentation
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-          [
-            gal.id,
-            gal.title,
-            gal.category,
-            gal.categoryId ?? null,
-            gal.caption,
-            gal.image,
-            gal.providerName ?? null,
-            gal.serviceName ?? null,
-            gal.createdAt ?? now,
-            Boolean(gal.isWorkDocumentation),
-          ],
-        );
-      }
     }
   }
 
@@ -2046,8 +1965,11 @@ class MarketplaceRepository {
     };
   }
 
-  async exportMarketplaceSnapshot(): Promise<Record<string, unknown>> {
+  async exportMarketplaceSnapshot(options?: {
+    includeRestrictedMedia?: boolean;
+  }): Promise<Record<string, unknown>> {
     await this.init();
+    const includeRestricted = Boolean(options?.includeRestrictedMedia);
     const [
       users,
       adminProfile,
@@ -2059,6 +1981,7 @@ class MarketplaceRepository {
       providerChats,
       galleryItems,
       mediaFiles,
+      embeddedMediaFiles,
       activityResult,
       storage,
     ] = await Promise.all([
@@ -2072,11 +1995,15 @@ class MarketplaceRepository {
       this.listProviderChats(),
       this.listGalleryItems(),
       listMediaFilesMetadata(500, 0),
+      collectAllMediaRowsForBackup(includeRestricted),
       this.listActivityLogs({ limit: 500, offset: 0 }),
       this.getStorageSummary(),
     ]);
 
+    const embeddedImages = collectEmbeddedPublicImages();
+
     return {
+      version: 2,
       exportedAt: new Date().toISOString(),
       brand: APP_CONFIG.brandName,
       storage,
@@ -2090,6 +2017,7 @@ class MarketplaceRepository {
         providerChats: providerChats.length,
         galleryItems: galleryItems.length,
         mediaFiles: mediaFiles.length,
+        embeddedImages: embeddedImages.length,
         activityLogs: activityResult.total,
       },
       data: {
@@ -2104,6 +2032,483 @@ class MarketplaceRepository {
         galleryItems,
         mediaFilesMetadata: mediaFiles,
         activityLogs: activityResult.logs,
+      },
+      embeddedImages,
+      embeddedMediaFiles,
+    };
+  }
+
+  async importMarketplaceBackup(
+    rawPayload: unknown,
+    actor: { userId: string; role: UserRole; name: string },
+  ): Promise<{
+    counts: Record<string, number>;
+    restoredImagesCount: number;
+  }> {
+    await this.init();
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Format file backup JSON tidak valid.");
+    }
+    const payload = rawPayload as {
+      data?: Record<string, unknown>;
+      embeddedImages?: unknown;
+      embeddedMediaFiles?: unknown;
+    };
+    const data = payload.data;
+    if (!data || typeof data !== "object") {
+      throw new Error("Struktur 'data' tidak ditemukan di dalam file backup JSON.");
+    }
+
+    const users = Array.isArray(data.users) ? (data.users as PublicUser[]) : null;
+    const categories = Array.isArray(data.categories)
+      ? (data.categories as ServiceCategory[])
+      : null;
+    const providers = Array.isArray(data.providers)
+      ? (data.providers as ProviderProfile[])
+      : null;
+    const services = Array.isArray(data.services)
+      ? (data.services as MarketplaceService[])
+      : null;
+    const orders = Array.isArray(data.orders) ? (data.orders as BookingOrder[]) : null;
+
+    if (!users || !categories || !providers || !services || !orders) {
+      throw new Error(
+        "File backup tidak lengkap. Pastikan berisi users, categories, providers, services, dan orders.",
+      );
+    }
+
+    const notifications = Array.isArray(data.notifications)
+      ? (data.notifications as OrderNotification[])
+      : [];
+    const providerChats = Array.isArray(data.providerChats)
+      ? (data.providerChats as ProviderAdminMessage[])
+      : [];
+    const galleryItems = Array.isArray(data.galleryItems)
+      ? (data.galleryItems as GalleryDocumentationItem[])
+      : [];
+    const adminProfile =
+      data.adminProfile && typeof data.adminProfile === "object"
+        ? (data.adminProfile as AdminProfileRecord)
+        : null;
+
+    let restoredImagesCount = 0;
+    if (Array.isArray(payload.embeddedImages)) {
+      for (const item of payload.embeddedImages as Partial<EmbeddedBackupImage>[]) {
+        if (!item || typeof item !== "object" || typeof item.base64 !== "string") continue;
+        const restoredPath = restorePublicImageFromBase64({
+          filename: typeof item.filename === "string" ? item.filename : undefined,
+          path: typeof item.path === "string" ? item.path : undefined,
+          mimeType: typeof item.mimeType === "string" ? item.mimeType : undefined,
+          base64: item.base64,
+        });
+        if (restoredPath) {
+          restoredImagesCount += 1;
+        }
+      }
+    }
+
+    const resolveImportedImage = async (
+      rawUrl: unknown,
+      ownerUserId: string,
+      purpose: "avatar" | "service_image" | "completion_proof" | "review_photo" | "gallery",
+      tx: SqlExecutor,
+    ): Promise<string | undefined> => {
+      if (typeof rawUrl !== "string") return undefined;
+      const trimmed = rawUrl.trim();
+      if (!trimmed || /^blob:/i.test(trimmed)) return undefined;
+      if (trimmed.startsWith("data:")) {
+        const saved = await saveDataUrlToPublicUpload(
+          {
+            dataUrl: trimmed,
+            ownerUserId,
+            purpose,
+          },
+          tx,
+        );
+        if (saved) {
+          restoredImagesCount += 1;
+          return saved.url;
+        }
+        return undefined;
+      }
+      if (trimmed.startsWith("/") && !trimmed.includes("..")) {
+        return trimmed;
+      }
+      return undefined;
+    };
+
+    const now = new Date().toISOString();
+
+    await db.transaction(async (tx) => {
+      // Preserve existing user password hashes/salts so active accounts remain loginable
+      const existingUsersRows = await tx.query<{
+        id: string;
+        email: string;
+        password_hash: string | null;
+        password_salt: string | null;
+      }>(`SELECT id, email, password_hash, password_salt FROM users`);
+
+      const credsById = new Map<string, { hash: string | null; salt: string | null }>();
+      const credsByEmail = new Map<string, { hash: string | null; salt: string | null }>();
+      for (const row of existingUsersRows) {
+        const pair = {
+          hash: row.password_hash ? String(row.password_hash) : null,
+          salt: row.password_salt ? String(row.password_salt) : null,
+        };
+        credsById.set(String(row.id), pair);
+        credsByEmail.set(String(row.email).toLowerCase(), pair);
+      }
+
+      await tx.execute(`DELETE FROM notifications`);
+      await tx.execute(`DELETE FROM provider_chats`);
+      await tx.execute(`DELETE FROM gallery_items`);
+      await tx.execute(`DELETE FROM orders`);
+      await tx.execute(`DELETE FROM services`);
+      await tx.execute(`DELETE FROM providers`);
+      await tx.execute(`DELETE FROM categories`);
+      await tx.execute(`DELETE FROM users`);
+
+      if (Array.isArray(payload.embeddedMediaFiles)) {
+        const mediaRows = payload.embeddedMediaFiles as Partial<EmbeddedBackupMediaRow>[];
+        if (actor.role === "admin") {
+          await tx.execute(`DELETE FROM media_files`);
+        } else {
+          await tx.execute(`DELETE FROM media_files WHERE access_scope = 'public'`);
+        }
+        for (const mf of mediaRows) {
+          if (
+            !mf ||
+            typeof mf.id !== "string" ||
+            typeof mf.contentBase64 !== "string" ||
+            typeof mf.mimeType !== "string"
+          ) {
+            continue;
+          }
+          if (actor.role !== "admin" && mf.accessScope === "restricted") {
+            continue;
+          }
+          await tx.execute(
+            `INSERT INTO media_files (
+              id, owner_user_id, purpose, access_scope, original_name, mime_type,
+              original_bytes, stored_bytes, compression, content_base64, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+            [
+              String(mf.id),
+              String(mf.ownerUserId || "system"),
+              String(mf.purpose || "gallery"),
+              mf.accessScope === "restricted" ? "restricted" : "public",
+              String(mf.originalName || mf.id),
+              String(mf.mimeType),
+              Number(mf.originalBytes || 0),
+              Number(mf.storedBytes || 0),
+              mf.compression === "gzip" ? "gzip" : "none",
+              mf.contentBase64,
+              String(mf.createdAt || now),
+            ],
+          );
+        }
+      }
+
+      for (const u of users) {
+        if (!u || !u.id || !u.email || !u.name) continue;
+        const emailLower = String(u.email).trim().toLowerCase();
+        const existingCred = credsById.get(String(u.id)) ?? credsByEmail.get(emailLower);
+        const resolvedAvatar = await resolveImportedImage(
+          u.avatarUrl,
+          String(u.id),
+          "avatar",
+          tx,
+        );
+        await tx.execute(
+          `INSERT INTO users (
+            id, username, name, email, phone, address, avatar_url, email_updated_at,
+            role, customer_status, password_hash, password_salt, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+          [
+            String(u.id),
+            u.username ? String(u.username) : null,
+            String(u.name),
+            emailLower,
+            String(u.phone ?? ""),
+            String(u.address ?? ""),
+            resolvedAvatar ?? null,
+            u.emailUpdatedAt ? String(u.emailUpdatedAt) : null,
+            u.role === "provider" || u.role === "admin" ? u.role : "customer",
+            u.customerStatus ?? null,
+            existingCred?.hash ?? null,
+            existingCred?.salt ?? null,
+            String(u.createdAt || now),
+          ],
+        );
+      }
+
+      if (adminProfile && adminProfile.name && adminProfile.email) {
+        const resolvedAdminAvatar = await resolveImportedImage(
+          adminProfile.avatarUrl,
+          "admin-root",
+          "avatar",
+          tx,
+        );
+        await tx.execute(`DELETE FROM admin_profiles WHERE id = $1`, ["admin-root"]);
+        await tx.execute(
+          `INSERT INTO admin_profiles (
+            id, username, name, email, phone, address, avatar_url, email_updated_at, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [
+            "admin-root",
+            adminProfile.username ? String(adminProfile.username) : null,
+            String(adminProfile.name),
+            String(adminProfile.email).trim().toLowerCase(),
+            String(adminProfile.phone ?? "-"),
+            String(adminProfile.address ?? "Kantor Pusat HomeExa"),
+            resolvedAdminAvatar ?? null,
+            adminProfile.emailUpdatedAt ? String(adminProfile.emailUpdatedAt) : null,
+            String(adminProfile.createdAt || now),
+          ],
+        );
+      }
+
+      for (const cat of categories) {
+        if (!cat || !cat.id || !cat.name) continue;
+        await tx.execute(
+          `INSERT INTO categories (id, name, slug, summary, active) VALUES ($1, $2, $3, $4, $5)`,
+          [
+            String(cat.id),
+            String(cat.name),
+            String(cat.slug || cat.id),
+            String(cat.summary ?? ""),
+            Boolean(cat.active ?? true),
+          ],
+        );
+      }
+
+      for (const prov of providers) {
+        if (!prov || !prov.id || !prov.userId) continue;
+        const resolvedAvatar =
+          (await resolveImportedImage(prov.avatarUrl, String(prov.userId), "avatar", tx)) ??
+          "/src/assets/images/provider_portrait_regina_1796803096807.jpg";
+        const safeDocPreview =
+          typeof prov.documentPreview === "string" &&
+          !prov.documentPreview.includes("..") &&
+          !/^blob:/i.test(prov.documentPreview)
+            ? prov.documentPreview
+            : null;
+        await tx.execute(
+          `INSERT INTO providers (
+            id, user_id, display_name, category_id, specialty, experience_years, hourly_rate,
+            service_area, bio, avatar_url, rating, review_count, available, verification_status,
+            rejection_reason, document_name, document_type, document_preview, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+          [
+            String(prov.id),
+            String(prov.userId),
+            String(prov.displayName),
+            String(prov.categoryId),
+            String(prov.specialty ?? ""),
+            Number(prov.experienceYears ?? 1),
+            Number(prov.hourlyRate ?? 100000),
+            String(prov.serviceArea ?? ""),
+            String(prov.bio ?? ""),
+            resolvedAvatar,
+            Number(prov.rating ?? 5),
+            Number(prov.reviewCount ?? 0),
+            Boolean(prov.available ?? true),
+            prov.verificationStatus ?? "pending_verification",
+            prov.rejectionReason ?? null,
+            String(prov.documentName ?? "dokumen.pdf"),
+            String(prov.documentType ?? "application/pdf"),
+            safeDocPreview,
+            String(prov.updatedAt || now),
+          ],
+        );
+      }
+
+      for (const srv of services) {
+        if (!srv || !srv.id || !srv.name) continue;
+        const resolvedImage =
+          (await resolveImportedImage(srv.image, "system", "service_image", tx)) ??
+          "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
+        await tx.execute(
+          `INSERT INTO services (
+            id, category_id, provider_id, location, name, price, unit, duration_hours,
+            rating, review_count, description, image, active, add_ons_json
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+          [
+            String(srv.id),
+            String(srv.categoryId),
+            srv.providerId ? String(srv.providerId) : null,
+            srv.location ? String(srv.location) : null,
+            String(srv.name),
+            Number(srv.price ?? 100000),
+            String(srv.unit ?? "jam"),
+            Number(srv.durationHours ?? 2),
+            Number(srv.rating ?? 5),
+            Number(srv.reviewCount ?? 0),
+            String(srv.description ?? ""),
+            resolvedImage,
+            Boolean(srv.active ?? true),
+            JSON.stringify(Array.isArray(srv.addOns) ? srv.addOns : []),
+          ],
+        );
+      }
+
+      for (const order of orders) {
+        if (!order || !order.id || !order.customerId) continue;
+        const resolvedProof = await resolveImportedImage(
+          order.completionProofUrl,
+          String(order.providerId),
+          "completion_proof",
+          tx,
+        );
+        const resolvedReviewPhoto = await resolveImportedImage(
+          order.reviewPhotoUrl,
+          String(order.customerId),
+          "review_photo",
+          tx,
+        );
+        await tx.execute(
+          `INSERT INTO orders (
+            id, customer_id, customer_name, customer_phone, provider_id, provider_name,
+            service_id, service_name, category_id, booking_date, time_period, time_slot, hours,
+            address, location_coords_json, notes, selected_add_ons_json, base_subtotal,
+            add_ons_subtotal, platform_fee, total_amount, payment_method, status, rejection_reason,
+            completion_proof_url, completion_note, completed_at, rating_given, review_comment,
+            review_photo_url, created_at, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+            $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32
+          )`,
+          [
+            String(order.id),
+            String(order.customerId),
+            String(order.customerName ?? ""),
+            String(order.customerPhone ?? ""),
+            String(order.providerId ?? ""),
+            String(order.providerName ?? ""),
+            String(order.serviceId ?? ""),
+            String(order.serviceName ?? ""),
+            String(order.categoryId ?? ""),
+            String(order.bookingDate ?? ""),
+            String(order.timePeriod ?? "Morning"),
+            String(order.timeSlot ?? "08:00 am"),
+            Number(order.hours ?? 1),
+            String(order.address ?? ""),
+            order.locationCoords ? JSON.stringify(order.locationCoords) : null,
+            String(order.notes ?? ""),
+            JSON.stringify(Array.isArray(order.selectedAddOns) ? order.selectedAddOns : []),
+            Number(order.baseSubtotal ?? 0),
+            Number(order.addOnsSubtotal ?? 0),
+            Number(order.platformFee ?? 0),
+            Number(order.totalAmount ?? 0),
+            String(order.paymentMethod ?? "QRIS Instan"),
+            String(order.status ?? "waiting_provider"),
+            order.rejectionReason ?? null,
+            resolvedProof ?? null,
+            order.completionNote ?? null,
+            order.completedAt ?? null,
+            order.ratingGiven ?? null,
+            order.reviewComment ?? null,
+            resolvedReviewPhoto ?? null,
+            String(order.createdAt || now),
+            String(order.updatedAt || now),
+          ],
+        );
+      }
+
+      for (const notif of notifications) {
+        if (!notif || !notif.id || !notif.userId) continue;
+        await tx.execute(
+          `INSERT INTO notifications (id, user_id, title, message, type, is_read, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            String(notif.id),
+            String(notif.userId),
+            String(notif.title ?? ""),
+            String(notif.message ?? ""),
+            String(notif.type ?? "info"),
+            Boolean(notif.read),
+            String(notif.createdAt || now),
+          ],
+        );
+      }
+
+      for (const chat of providerChats) {
+        if (!chat || !chat.id || !chat.providerId) continue;
+        await tx.execute(
+          `INSERT INTO provider_chats (
+            id, provider_id, sender_role, sender_user_id, sender_name, message, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            String(chat.id),
+            String(chat.providerId),
+            chat.senderRole === "admin" ? "admin" : "provider",
+            String(chat.senderUserId ?? ""),
+            String(chat.senderName ?? ""),
+            String(chat.message ?? ""),
+            String(chat.createdAt || now),
+          ],
+        );
+      }
+
+      for (const gal of galleryItems) {
+        if (!gal || !gal.id || !gal.title) continue;
+        const resolvedGalImg =
+          (await resolveImportedImage(gal.image, "system", "gallery", tx)) ??
+          "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
+        await tx.execute(
+          `INSERT INTO gallery_items (
+            id, title, category, category_id, caption, image, provider_name, service_name,
+            created_at, is_work_documentation
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            String(gal.id),
+            String(gal.title),
+            String(gal.category ?? "Dokumentasi Layanan"),
+            gal.categoryId ? String(gal.categoryId) : null,
+            String(gal.caption ?? ""),
+            resolvedGalImg,
+            gal.providerName ? String(gal.providerName) : null,
+            gal.serviceName ? String(gal.serviceName) : null,
+            String(gal.createdAt || now),
+            Boolean(gal.isWorkDocumentation),
+          ],
+        );
+      }
+
+      await this.setSystemMeta("initial_seed_completed", "true", tx);
+      await this.setSystemMeta("last_backup_restore_at", now, tx);
+
+      await this.recordActivity(
+        {
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          actorName: actor.name,
+          action: "BACKUP_RESTORE",
+          entityType: "database",
+          entityId: "sqlite",
+          summary: `${actor.name} memulihkan database lokal & aset gambar dari file backup JSON.`,
+          metadata: {
+            users: users.length,
+            providers: providers.length,
+            services: services.length,
+            orders: orders.length,
+            galleryItems: galleryItems.length,
+            restoredImagesCount,
+          },
+        },
+        tx,
+      );
+    });
+
+    return {
+      restoredImagesCount,
+      counts: {
+        users: users.length,
+        categories: categories.length,
+        providers: providers.length,
+        services: services.length,
+        orders: orders.length,
+        galleryItems: galleryItems.length,
       },
     };
   }

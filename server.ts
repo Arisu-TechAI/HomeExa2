@@ -10,9 +10,11 @@ import { APP_CONFIG } from "./appConfig.js";
 import { hashSecret, verifySecret } from "./server/crypto.js";
 import { db } from "./server/db.js";
 import {
+  ensurePublicUploadsDir,
   getMediaFileById,
   listMediaFilesMetadata,
   saveDataUrlToMediaFile,
+  saveDataUrlToPublicUpload,
 } from "./server/mediaStore.js";
 import { repo } from "./server/repository.js";
 import type {
@@ -175,8 +177,28 @@ async function startServer() {
 
   const app = express();
   app.set("trust proxy", 1);
-  app.use(express.json({ limit: "15mb" }));
+  const defaultJsonParser = express.json({ limit: "15mb" });
+  const backupJsonParser = express.json({ limit: "60mb" });
+  app.use((req, res, next) => {
+    if (req.path === "/api/backup/import") {
+      backupJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
   app.use(express.urlencoded({ extended: true, limit: "15mb" }));
+
+  // Serve permanently stored uploaded images from public/uploads/ in both dev and production
+  const publicUploadsDir = ensurePublicUploadsDir();
+  app.use(
+    "/uploads",
+    express.static(publicUploadsDir, {
+      maxAge: "7d",
+      setHeaders: (res) => {
+        res.setHeader("X-Content-Type-Options", "nosniff");
+      },
+    }),
+  );
 
   // CSRF check for cookie-authenticated state-changing requests
   app.use("/api", (req, res, next) => {
@@ -267,13 +289,14 @@ async function startServer() {
           photoUrl: o.reviewPhotoUrl,
         }));
 
+      const seedCompleted = await repo.getSystemMeta("initial_seed_completed");
       res.json({
         categories,
         services: servicesWithLocation,
         providers: activeProviders,
         reviews: completedReviews,
         galleryItems:
-          galleryItems.length > 0
+          seedCompleted === "true" || galleryItems.length > 0
             ? galleryItems
             : APP_CONFIG.gallery.map((g) => ({ ...g, isWorkDocumentation: false })),
         authConfig: {
@@ -798,21 +821,20 @@ async function startServer() {
         }
       }
 
-      // Compress and store uploaded avatar in media_files if provided as data URL
+      // Save uploaded avatar directly to public/uploads/ and store /uploads/... in SQLite
       let resolvedAvatarUrl: string | undefined;
       if (typeof avatarUrl === "string") {
         const trimmedAvatar = avatarUrl.trim();
         if (trimmedAvatar.startsWith("data:")) {
-          const savedAvatar = await saveDataUrlToMediaFile({
+          const savedAvatar = await saveDataUrlToPublicUpload({
             dataUrl: trimmedAvatar,
             ownerUserId: ctx.user.id,
             purpose: "avatar",
-            accessScope: "public",
             originalName: `avatar-${ctx.user.id}`,
           });
           if (!savedAvatar) {
             res.status(400).json({
-              error: "Foto profil gagal diproses. Gunakan PNG/JPG/WEBP/GIF maksimal 3 MB.",
+              error: "Foto profil gagal diproses. Gunakan PNG/JPG/WEBP/GIF maksimal 5 MB.",
             });
             return;
           }
@@ -853,7 +875,10 @@ async function startServer() {
           entityType: "admin",
           entityId: "admin-root",
           summary: `${cleanName} memperbarui profil akun Admin.`,
-          metadata: { emailChanged: isEmailChanging, uploadedAvatar: Boolean(resolvedAvatarUrl?.startsWith("/api/files/")) },
+          metadata: {
+            emailChanged: isEmailChanging,
+            uploadedAvatar: Boolean(resolvedAvatarUrl?.startsWith("/uploads/")),
+          },
         });
         res.json({ user: await repo.getAdminPublicUser() });
         return;
@@ -1659,16 +1684,15 @@ async function startServer() {
           });
           return;
         }
-        const saved = await saveDataUrlToMediaFile({
+        const saved = await saveDataUrlToPublicUpload({
           dataUrl: sanitized,
           ownerUserId: ctx.user.id,
           purpose: "review_photo",
-          accessScope: "public",
           originalName: `review-${order.id}.jpg`,
         });
         if (!saved) {
           res.status(400).json({
-            error: "Foto ulasan gagal disimpan. Pastikan ukuran gambar maksimal 3 MB.",
+            error: "Foto ulasan gagal disimpan. Pastikan ukuran gambar maksimal 5 MB.",
           });
           return;
         }
@@ -1792,16 +1816,15 @@ async function startServer() {
         }
         const trimmedAvatar = avatarUrl.trim();
         if (trimmedAvatar.startsWith("data:")) {
-          const savedAvatar = await saveDataUrlToMediaFile({
+          const savedAvatar = await saveDataUrlToPublicUpload({
             dataUrl: trimmedAvatar,
             ownerUserId: ctx.user.id,
             purpose: "avatar",
-            accessScope: "public",
             originalName: `avatar-${ctx.user.id}`,
           });
           if (!savedAvatar) {
             res.status(400).json({
-              error: "Foto profil gagal diproses. Gunakan PNG/JPG/WEBP/GIF maksimal 3 MB.",
+              error: "Foto profil gagal diproses. Gunakan PNG/JPG/WEBP/GIF maksimal 5 MB.",
             });
             return;
           }
@@ -1904,20 +1927,21 @@ async function startServer() {
       let resolvedImage =
         fallbackImageMap[chosenCat] ?? "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
       if (customImage) {
-        const savedImg = await saveDataUrlToMediaFile({
+        const savedImg = await saveDataUrlToPublicUpload({
           dataUrl: customImage,
           ownerUserId: ctx.user.id,
           purpose: "service_image",
-          accessScope: "public",
           originalName: `service-${String(name).trim().slice(0, 40)}.jpg`,
         });
         if (!savedImg) {
           res.status(400).json({
-            error: "Foto layanan gagal disimpan. Gunakan gambar PNG/JPG/WEBP maksimal 3 MB.",
+            error: "Foto layanan gagal disimpan. Gunakan gambar PNG/JPG/WEBP maksimal 5 MB.",
           });
           return;
         }
         resolvedImage = savedImg.url;
+      } else if (typeof image === "string" && isSafeAvatarUrl(image) && image.trim().length > 0) {
+        resolvedImage = image.trim();
       }
 
       const resolvedLocation = String(location || provider.serviceArea || "").trim();
@@ -1992,21 +2016,20 @@ async function startServer() {
       if (typeof image === "string" && image.trim().length > 0) {
         const customImage = sanitizeImageDataUrl(image);
         if (customImage) {
-          const savedImg = await saveDataUrlToMediaFile({
+          const savedImg = await saveDataUrlToPublicUpload({
             dataUrl: customImage,
             ownerUserId: ctx.user.id,
             purpose: "service_image",
-            accessScope: "public",
             originalName: `service-${service.id}.jpg`,
           });
           if (!savedImg) {
             res.status(400).json({
-              error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 3 MB.",
+              error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 5 MB.",
             });
             return;
           }
           service.image = savedImg.url;
-        } else if (image.trim().startsWith("/")) {
+        } else if (isSafeAvatarUrl(image)) {
           service.image = image.trim();
         }
       }
@@ -2104,16 +2127,15 @@ async function startServer() {
           });
           return;
         }
-        const savedProof = await saveDataUrlToMediaFile({
+        const savedProof = await saveDataUrlToPublicUpload({
           dataUrl: safeCompletionProof,
           ownerUserId: ctx.user.id,
           purpose: "completion_proof",
-          accessScope: "public",
           originalName: `proof-${order.id}.jpg`,
         });
         if (!savedProof) {
           res.status(400).json({
-            error: "Foto bukti kerja gagal disimpan ke database. Pastikan ukuran gambar maksimal 3 MB.",
+            error: "Foto bukti kerja gagal disimpan. Pastikan ukuran gambar maksimal 5 MB.",
           });
           return;
         }
@@ -2305,6 +2327,72 @@ async function startServer() {
     }),
   );
 
+  // Full Backup Export & Restore (accessible to Account Settings & Admin Dashboard)
+  app.get(
+    "/api/backup/export",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx) {
+        res.status(401).json({ error: "Silakan masuk terlebih dahulu untuk mengekspor backup data." });
+        return;
+      }
+      const snapshot = await repo.exportMarketplaceSnapshot({
+        includeRestrictedMedia: ctx.user.role === "admin",
+      });
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: ctx.user.role,
+        actorName: ctx.user.name,
+        action: "BACKUP_EXPORT",
+        entityType: "database",
+        entityId: "snapshot",
+        summary: `${ctx.user.name} mengekspor file backup lengkap JSON beserta aset gambar.`,
+        metadata: snapshot.counts as Record<string, unknown>,
+      });
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="homeexa-backup-${dateStamp}.json"`,
+      );
+      res.send(JSON.stringify(snapshot, null, 2));
+    }),
+  );
+
+  app.post(
+    "/api/backup/import",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx) {
+        res.status(401).json({ error: "Silakan masuk terlebih dahulu untuk memulihkan backup data." });
+        return;
+      }
+      try {
+        const result = await repo.importMarketplaceBackup(req.body, {
+          userId: ctx.user.id,
+          role: ctx.user.role,
+          name: ctx.user.name,
+        });
+        res.json({
+          ok: true,
+          ...result,
+          message: `Backup berhasil dipulihkan ke database lokal (${result.restoredImagesCount} gambar dipulihkan ke public/uploads).`,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Gagal memulihkan file backup JSON.";
+        if (
+          msg.includes("Format file") ||
+          msg.includes("Struktur") ||
+          msg.includes("File backup tidak lengkap")
+        ) {
+          res.status(400).json({ error: msg });
+          return;
+        }
+        throw err;
+      }
+    }),
+  );
+
   app.get(
     "/api/admin/backup/export",
     asyncHandler(async (req, res) => {
@@ -2313,7 +2401,7 @@ async function startServer() {
         res.status(403).json({ error: "Akses khusus Admin HomeExa." });
         return;
       }
-      const snapshot = await repo.exportMarketplaceSnapshot();
+      const snapshot = await repo.exportMarketplaceSnapshot({ includeRestrictedMedia: true });
       await repo.recordActivity({
         actorUserId: ctx.user.id,
         actorRole: "admin",
@@ -2491,16 +2579,15 @@ async function startServer() {
         fallbackImageMap[category.id] ?? "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
       const customImage = sanitizeImageDataUrl(image);
       if (customImage) {
-        const savedImg = await saveDataUrlToMediaFile({
+        const savedImg = await saveDataUrlToPublicUpload({
           dataUrl: customImage,
           ownerUserId: ctx.user.id,
           purpose: "service_image",
-          accessScope: "public",
           originalName: `service-${String(name).trim().slice(0, 40)}.jpg`,
         });
         if (!savedImg) {
           res.status(400).json({
-            error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 3 MB.",
+            error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 5 MB.",
           });
           return;
         }
@@ -2602,16 +2689,15 @@ async function startServer() {
       if (typeof image === "string" && image.trim().length > 0) {
         const customImage = sanitizeImageDataUrl(image);
         if (customImage) {
-          const savedImg = await saveDataUrlToMediaFile({
+          const savedImg = await saveDataUrlToPublicUpload({
             dataUrl: customImage,
             ownerUserId: ctx.user.id,
             purpose: "service_image",
-            accessScope: "public",
             originalName: `service-${service.id}.jpg`,
           });
           if (!savedImg) {
             res.status(400).json({
-              error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 3 MB.",
+              error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 5 MB.",
             });
             return;
           }
@@ -2684,16 +2770,15 @@ async function startServer() {
       let resolvedImage = "";
       const customImage = sanitizeImageDataUrl(image);
       if (customImage) {
-        const savedImg = await saveDataUrlToMediaFile({
+        const savedImg = await saveDataUrlToPublicUpload({
           dataUrl: customImage,
           ownerUserId: ctx.user.id,
           purpose: "gallery",
-          accessScope: "public",
           originalName: `gallery-${String(title).trim().slice(0, 40)}.jpg`,
         });
         if (!savedImg) {
           res.status(400).json({
-            error: "Foto galeri gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 3 MB.",
+            error: "Foto galeri gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 5 MB.",
           });
           return;
         }
