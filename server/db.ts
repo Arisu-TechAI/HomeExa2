@@ -1,10 +1,10 @@
-import { PGlite } from "@electric-sql/pglite";
 import fs from "fs";
 import mysql from "mysql2/promise";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import path from "path";
 import { Pool, type PoolClient } from "pg";
 
-export type SqlDialect = "postgres" | "mysql";
+export type SqlDialect = "sqlite" | "postgres" | "mysql";
 
 export interface SqlExecutor {
   dialect: SqlDialect;
@@ -27,7 +27,7 @@ function sanitizeConnectionError(err: unknown): string {
 
 /**
  * Converts PostgreSQL-style positional placeholders ($1, $2, ...) outside single-quoted
- * string literals into MySQL `?` placeholders with correctly ordered parameters.
+ * string literals into `?` placeholders with correctly ordered parameters (for MySQL & SQLite).
  */
 export function convertPostgresPlaceholdersToMysql(
   sql: string,
@@ -70,16 +70,27 @@ export function convertPostgresPlaceholdersToMysql(
   return { sql: result, params: orderedParams };
 }
 
+function normalizeSqliteParams(params: unknown[]): SQLInputValue[] {
+  return params.map((p) => {
+    if (p === undefined || p === null) return null;
+    if (typeof p === "boolean") return p ? 1 : 0;
+    if (typeof p === "number" || typeof p === "bigint" || typeof p === "string") return p;
+    if (p instanceof Uint8Array) return p;
+    return String(p);
+  });
+}
+
 class DatabaseManager {
-  private dialect: SqlDialect = "postgres";
-  private mode = "PostgreSQL Lokal (PGlite)";
+  private dialect: SqlDialect = "sqlite";
+  private mode = "SQLite Lokal (.data/homeexa.sqlite)";
   private externalConnected = false;
   private sslEnabled = false;
   private lastConnectionError: string | undefined = undefined;
 
   private pgPool: Pool | null = null;
   private mysqlPool: mysql.Pool | null = null;
-  private pglite: PGlite | null = null;
+  private sqlite: DatabaseSync | null = null;
+  private sqliteTxQueue: Promise<unknown> = Promise.resolve();
   private initPromise: Promise<void> | null = null;
 
   getInfo(): DatabaseConnectionInfo {
@@ -185,6 +196,28 @@ class DatabaseManager {
     return { type: "local" };
   }
 
+  private resolveSqlitePath(): string {
+    const customPath = process.env.SQLITE_DB_PATH?.trim();
+    if (customPath) {
+      return path.isAbsolute(customPath)
+        ? customPath
+        : path.resolve(process.cwd(), customPath);
+    }
+    return path.resolve(process.cwd(), ".data", "homeexa.sqlite");
+  }
+
+  private openLocalSqlite(dbPath: string): DatabaseSync {
+    const dir = path.dirname(dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const instance = new DatabaseSync(dbPath);
+    instance.exec("PRAGMA busy_timeout = 5000;");
+    instance.exec("PRAGMA journal_mode = DELETE;");
+    instance.exec("PRAGMA synchronous = FULL;");
+    return instance;
+  }
+
   private async connectAndEnsureSchema(): Promise<void> {
     const cfg = this.resolveExternalConfig();
     this.lastConnectionError = undefined;
@@ -217,7 +250,7 @@ class DatabaseManager {
         const safeErr = sanitizeConnectionError(err);
         this.lastConnectionError = `PostgreSQL eksternal gagal terhubung (${safeErr})`;
         console.warn(
-          "[HomeExa DB] External PostgreSQL connection failed, falling back to local PGlite:",
+          "[HomeExa DB] External PostgreSQL connection failed, falling back to local SQLite:",
           safeErr,
         );
       }
@@ -250,91 +283,46 @@ class DatabaseManager {
         const safeErr = sanitizeConnectionError(err);
         this.lastConnectionError = `MySQL eksternal gagal terhubung (${safeErr})`;
         console.warn(
-          "[HomeExa DB] External MySQL connection failed, falling back to local PGlite:",
+          "[HomeExa DB] External MySQL connection failed, falling back to local SQLite:",
           safeErr,
         );
       }
     }
 
-    // Fallback: embedded PostgreSQL persisted in .data/pgdata
-    const pgDir = path.resolve(process.cwd(), ".data", "pgdata");
-    const tryInitPglite = async (targetDir?: string): Promise<PGlite> => {
-      const instance = targetDir ? new PGlite(targetDir) : new PGlite();
-      await instance.waitReady;
-      return instance;
-    };
-
+    // Default & self-contained local database: SQLite persisted inside .data/homeexa.sqlite
+    const sqlitePath = this.resolveSqlitePath();
+    const relDisplay = path.relative(process.cwd(), sqlitePath) || ".data/homeexa.sqlite";
     try {
-      if (!fs.existsSync(pgDir)) {
-        fs.mkdirSync(pgDir, { recursive: true });
-      }
-      this.pglite = await tryInitPglite(pgDir);
-      this.dialect = "postgres";
+      this.sqlite = this.openLocalSqlite(sqlitePath);
+      this.dialect = "sqlite";
       this.externalConnected = false;
       this.sslEnabled = false;
-      this.mode = "PostgreSQL Lokal (.data/pgdata)";
+      this.mode = `SQLite Lokal (${relDisplay})`;
       await this.ensureSchema();
-      console.log("[HomeExa DB] Using local persistent PostgreSQL (.data/pgdata).");
+      console.log(`[HomeExa DB] Using local self-contained SQLite (${relDisplay}).`);
       return;
-    } catch (pgErr) {
-      const pidFile = path.join(pgDir, "postmaster.pid");
-      if (fs.existsSync(pidFile)) {
-        console.warn("[HomeExa DB] Removing stale postmaster.pid and retrying PGlite startup...");
-        try {
-          fs.unlinkSync(pidFile);
-          this.pglite = await tryInitPglite(pgDir);
-          this.dialect = "postgres";
-          this.externalConnected = false;
-          this.sslEnabled = false;
-          this.mode = "PostgreSQL Lokal (.data/pgdata)";
-          await this.ensureSchema();
-          console.log("[HomeExa DB] Recovered local persistent PostgreSQL (.data/pgdata).");
-          return;
-        } catch {
-          // Fall through to pgdata reset
-        }
-      }
-
+    } catch (sqliteErr) {
       console.warn(
-        "[HomeExa DB] Local .data/pgdata failed to initialize, resetting directory and re-seeding:",
-        pgErr instanceof Error ? pgErr.message : pgErr,
+        `[HomeExa DB] Local SQLite (${relDisplay}) failed, falling back to in-memory SQLite:`,
+        sqliteErr instanceof Error ? sqliteErr.message : sqliteErr,
       );
-      try {
-        fs.rmSync(pgDir, { recursive: true, force: true });
-        fs.mkdirSync(pgDir, { recursive: true });
-        this.pglite = await tryInitPglite(pgDir);
-        this.dialect = "postgres";
-        this.externalConnected = false;
-        this.sslEnabled = false;
-        this.mode = "PostgreSQL Lokal (.data/pgdata)";
-        await this.ensureSchema();
-        console.log("[HomeExa DB] Rebuilt clean local PostgreSQL (.data/pgdata).");
-        return;
-      } catch (resetErr) {
-        console.warn(
-          "[HomeExa DB] Disk-backed PGlite failed after reset, falling back to in-memory PGlite:",
-          resetErr instanceof Error ? resetErr.message : resetErr,
-        );
-      }
+      this.sqlite = new DatabaseSync(":memory:");
+      this.dialect = "sqlite";
+      this.externalConnected = false;
+      this.sslEnabled = false;
+      this.mode = "SQLite In-Memory";
+      await this.ensureSchema();
     }
-
-    this.pglite = await tryInitPglite();
-    this.dialect = "postgres";
-    this.externalConnected = false;
-    this.sslEnabled = false;
-    this.mode = "PostgreSQL In-Memory (PGlite)";
-    await this.ensureSchema();
-    console.log("[HomeExa DB] Using in-memory PGlite fallback.");
   }
 
   async close(): Promise<void> {
-    if (this.pglite) {
-      const instance = this.pglite;
-      this.pglite = null;
+    if (this.sqlite) {
+      const instance = this.sqlite;
+      this.sqlite = null;
       try {
-        await instance.close();
+        instance.close();
       } catch (err) {
-        console.warn("[HomeExa DB] Error closing PGlite:", err);
+        console.warn("[HomeExa DB] Error closing SQLite:", err);
       }
     }
     if (this.pgPool) {
@@ -357,13 +345,41 @@ class DatabaseManager {
   }
 
   private async ensureSchema(): Promise<void> {
-    const ddl = this.dialect === "mysql" ? MYSQL_SCHEMA_STATEMENTS : POSTGRES_SCHEMA_STATEMENTS;
+    const ddl =
+      this.dialect === "mysql"
+        ? MYSQL_SCHEMA_STATEMENTS
+        : this.dialect === "sqlite"
+          ? SQLITE_SCHEMA_STATEMENTS
+          : POSTGRES_SCHEMA_STATEMENTS;
     for (const statement of ddl) {
       await this.executeInternal(statement);
     }
   }
 
+  private runSqliteQuery<T>(sql: string, params: unknown[] = []): T[] {
+    if (!this.sqlite) throw new Error("SQLite not initialized");
+    const converted = convertPostgresPlaceholdersToMysql(sql, params);
+    const stmt = this.sqlite.prepare(converted.sql);
+    const rows = stmt.all(...normalizeSqliteParams(converted.params));
+    return rows.map((row) => ({ ...(row as Record<string, unknown>) }) as T);
+  }
+
+  private runSqliteExecute(sql: string, params: unknown[] = []): void {
+    if (!this.sqlite) throw new Error("SQLite not initialized");
+    const converted = convertPostgresPlaceholdersToMysql(sql, params);
+    if (converted.params.length === 0) {
+      this.sqlite.exec(converted.sql);
+      return;
+    }
+    const stmt = this.sqlite.prepare(converted.sql);
+    stmt.run(...normalizeSqliteParams(converted.params));
+  }
+
   private async executeInternal(sql: string, params: unknown[] = []): Promise<void> {
+    if (this.dialect === "sqlite" && this.sqlite) {
+      this.runSqliteExecute(sql, params);
+      return;
+    }
     if (this.dialect === "mysql" && this.mysqlPool) {
       const converted = convertPostgresPlaceholdersToMysql(sql, params);
       await this.mysqlPool.query(converted.sql, converted.params);
@@ -373,15 +389,14 @@ class DatabaseManager {
       await this.pgPool.query(sql, params);
       return;
     }
-    if (this.pglite) {
-      await this.pglite.query(sql, params);
-      return;
-    }
     throw new Error("Database not initialized");
   }
 
   async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
     await this.init();
+    if (this.dialect === "sqlite" && this.sqlite) {
+      return this.runSqliteQuery<T>(sql, params);
+    }
     if (this.dialect === "mysql" && this.mysqlPool) {
       const converted = convertPostgresPlaceholdersToMysql(sql, params);
       const [rows] = await this.mysqlPool.query(converted.sql, converted.params);
@@ -390,10 +405,6 @@ class DatabaseManager {
     if (this.pgPool) {
       const res = await this.pgPool.query(sql, params);
       return res.rows as T[];
-    }
-    if (this.pglite) {
-      const res = await this.pglite.query<T>(sql, params);
-      return res.rows;
     }
     throw new Error("Database not initialized");
   }
@@ -405,6 +416,37 @@ class DatabaseManager {
 
   async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
     await this.init();
+
+    if (this.dialect === "sqlite" && this.sqlite) {
+      const sqliteDb = this.sqlite;
+      const runTx = async (): Promise<T> => {
+        sqliteDb.exec("BEGIN IMMEDIATE");
+        const tx: SqlExecutor = {
+          dialect: "sqlite",
+          query: async <R = Record<string, unknown>>(sql: string, params: unknown[] = []) =>
+            this.runSqliteQuery<R>(sql, params),
+          execute: async (sql: string, params: unknown[] = []) => {
+            this.runSqliteExecute(sql, params);
+          },
+        };
+        try {
+          const result = await fn(tx);
+          sqliteDb.exec("COMMIT");
+          return result;
+        } catch (err) {
+          try {
+            sqliteDb.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback error if transaction was already closed
+          }
+          throw err;
+        }
+      };
+
+      const next = this.sqliteTxQueue.then(runTx, runTx);
+      this.sqliteTxQueue = next.catch(() => undefined);
+      return next;
+    }
 
     if (this.dialect === "mysql" && this.mysqlPool) {
       const conn = await this.mysqlPool.getConnection();
@@ -458,25 +500,203 @@ class DatabaseManager {
       }
     }
 
-    if (this.pglite) {
-      return this.pglite.transaction(async (pgTx) => {
-        const tx: SqlExecutor = {
-          dialect: "postgres",
-          query: async <R = Record<string, unknown>>(sql: string, params: unknown[] = []) => {
-            const res = await pgTx.query<R>(sql, params);
-            return res.rows;
-          },
-          execute: async (sql: string, params: unknown[] = []) => {
-            await pgTx.query(sql, params);
-          },
-        };
-        return fn(tx);
-      });
-    }
-
     throw new Error("Database not initialized");
   }
 }
+
+const SQLITE_SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL,
+    avatar_url TEXT,
+    email_updated_at TEXT,
+    role TEXT NOT NULL,
+    customer_status TEXT,
+    password_hash TEXT,
+    password_salt TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS admin_credentials (
+    id TEXT PRIMARY KEY,
+    username TEXT,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    password_updated_via_reset INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS admin_profiles (
+    id TEXT PRIMARY KEY,
+    username TEXT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL,
+    avatar_url TEXT,
+    email_updated_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS password_reset_challenges (
+    email TEXT PRIMARY KEY,
+    target_type TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    code_salt TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS categories (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE TABLE IF NOT EXISTS providers (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    specialty TEXT NOT NULL,
+    experience_years INTEGER NOT NULL,
+    hourly_rate INTEGER NOT NULL,
+    service_area TEXT NOT NULL,
+    bio TEXT NOT NULL,
+    avatar_url TEXT NOT NULL,
+    rating REAL NOT NULL,
+    review_count INTEGER NOT NULL,
+    available INTEGER NOT NULL DEFAULT 1,
+    verification_status TEXT NOT NULL,
+    rejection_reason TEXT,
+    document_name TEXT NOT NULL,
+    document_type TEXT NOT NULL,
+    document_preview TEXT,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS services (
+    id TEXT PRIMARY KEY,
+    category_id TEXT NOT NULL,
+    provider_id TEXT,
+    location TEXT,
+    name TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    unit TEXT NOT NULL,
+    duration_hours INTEGER NOT NULL,
+    rating REAL NOT NULL,
+    review_count INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    image TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    add_ons_json TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL,
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    provider_name TEXT NOT NULL,
+    service_id TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    booking_date TEXT NOT NULL,
+    time_period TEXT NOT NULL,
+    time_slot TEXT NOT NULL,
+    hours INTEGER NOT NULL,
+    address TEXT NOT NULL,
+    location_coords_json TEXT,
+    notes TEXT NOT NULL,
+    selected_add_ons_json TEXT NOT NULL,
+    base_subtotal INTEGER NOT NULL,
+    add_ons_subtotal INTEGER NOT NULL,
+    platform_fee INTEGER NOT NULL,
+    total_amount INTEGER NOT NULL,
+    payment_method TEXT NOT NULL,
+    status TEXT NOT NULL,
+    rejection_reason TEXT,
+    completion_proof_url TEXT,
+    completion_note TEXT,
+    completed_at TEXT,
+    rating_given INTEGER,
+    review_comment TEXT,
+    review_photo_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    type TEXT NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS provider_chats (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    sender_role TEXT NOT NULL,
+    sender_user_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS gallery_items (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    category_id TEXT,
+    caption TEXT NOT NULL,
+    image TEXT NOT NULL,
+    provider_name TEXT,
+    service_name TEXT,
+    created_at TEXT,
+    is_work_documentation INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS media_files (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    access_scope TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    original_bytes INTEGER NOT NULL,
+    stored_bytes INTEGER NOT NULL,
+    compression TEXT NOT NULL,
+    content_base64 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS activity_logs (
+    id TEXT PRIMARY KEY,
+    actor_user_id TEXT NOT NULL,
+    actor_role TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    metadata_json TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_provider ON orders(provider_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_logs(created_at DESC)`,
+];
 
 const POSTGRES_SCHEMA_STATEMENTS: string[] = [
   `CREATE TABLE IF NOT EXISTS users (

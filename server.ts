@@ -17,6 +17,7 @@ import {
 import { repo } from "./server/repository.js";
 import type {
   BookingOrder,
+  GalleryDocumentationItem,
   MarketplaceService,
   OrderStatus,
   ProviderProfile,
@@ -909,6 +910,120 @@ async function startServer() {
     }),
   );
 
+  // Change or set password for logged-in user (Customer / Provider / Admin)
+  app.put(
+    "/api/account/password",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx) {
+        res.status(401).json({ error: "Silakan masuk terlebih dahulu untuk mengubah kata sandi." });
+        return;
+      }
+
+      const { currentPassword, newPassword, confirmPassword } = req.body ?? {};
+      const cleanCurrent = String(currentPassword ?? "");
+      const cleanNew = String(newPassword ?? "");
+      const cleanConfirm = String(confirmPassword ?? "");
+
+      if (cleanNew.length < 6) {
+        res.status(400).json({ error: "Password baru minimal 6 karakter." });
+        return;
+      }
+      if (cleanNew !== cleanConfirm) {
+        res.status(400).json({ error: "Konfirmasi password baru tidak cocok." });
+        return;
+      }
+
+      const { hash, salt } = hashSecret(cleanNew);
+      const now = new Date().toISOString();
+
+      if (ctx.user.role === "admin") {
+        const [adminCred, adminPublic] = await Promise.all([
+          repo.getAdminCredential(),
+          repo.getAdminPublicUser(),
+        ]);
+        const envAdminPass = process.env.ADMIN_PASSCODE?.trim();
+        let currentValid = false;
+
+        if (adminCred?.passwordUpdatedViaReset) {
+          currentValid = verifySecret(cleanCurrent, adminCred.passwordHash, adminCred.passwordSalt);
+        } else if (envAdminPass && envAdminPass.length > 0) {
+          const a = Buffer.from(cleanCurrent);
+          const b = Buffer.from(envAdminPass);
+          currentValid = a.length === b.length && crypto.timingSafeEqual(a, b);
+        } else if (adminCred) {
+          currentValid = verifySecret(cleanCurrent, adminCred.passwordHash, adminCred.passwordSalt);
+        } else {
+          currentValid = true;
+        }
+
+        if (!currentValid) {
+          res.status(401).json({ error: "Password Admin saat ini tidak sesuai." });
+          return;
+        }
+
+        await repo.upsertAdminCredential({
+          username: adminCred?.username ?? adminPublic.username,
+          email: adminPublic.email,
+          passwordHash: hash,
+          passwordSalt: salt,
+          claimedAt: adminCred?.claimedAt ?? now,
+          passwordUpdatedViaReset: true,
+        });
+
+        await repo.recordActivity({
+          actorUserId: "admin-root",
+          actorRole: "admin",
+          actorName: adminPublic.name,
+          action: "PASSWORD_CHANGE",
+          entityType: "admin",
+          entityId: "admin-root",
+          summary: `${adminPublic.name} memperbarui kata sandi Admin secara lokal.`,
+        });
+
+        res.json({
+          ok: true,
+          user: await repo.getAdminPublicUser(),
+          message: "Password Admin berhasil diperbarui dan tersimpan permanen di database lokal.",
+        });
+        return;
+      }
+
+      const user = await repo.findUserById(ctx.user.id);
+      if (!user) {
+        res.status(404).json({ error: "Akun pengguna tidak ditemukan." });
+        return;
+      }
+
+      if (user.passwordHash) {
+        if (!cleanCurrent || !verifySecret(cleanCurrent, user.passwordHash, user.passwordSalt ?? "")) {
+          res.status(401).json({ error: "Password saat ini tidak sesuai." });
+          return;
+        }
+      }
+
+      user.passwordHash = hash;
+      user.passwordSalt = salt;
+      await repo.updateUser(user);
+
+      await repo.recordActivity({
+        actorUserId: user.id,
+        actorRole: user.role,
+        actorName: user.name,
+        action: "PASSWORD_CHANGE",
+        entityType: "user",
+        entityId: user.id,
+        summary: `${user.name} memperbarui kata sandi akun secara lokal.`,
+      });
+
+      res.json({
+        ok: true,
+        user: repo.toPublicUser(user),
+        message: "Password berhasil disimpan secara permanen di database lokal.",
+      });
+    }),
+  );
+
   // Forgot password Step 1 (persisted in database)
   app.post(
     "/api/auth/forgot-password/request",
@@ -1656,9 +1771,46 @@ async function startServer() {
         return;
       }
 
-      const { displayName, specialty, experienceYears, hourlyRate, serviceArea, bio, available } =
-        req.body ?? {};
+      const {
+        displayName,
+        specialty,
+        experienceYears,
+        hourlyRate,
+        serviceArea,
+        bio,
+        available,
+        avatarUrl,
+      } = req.body ?? {};
       const prevArea = provider.serviceArea;
+      let resolvedAvatarUrl: string | undefined;
+      if (typeof avatarUrl === "string") {
+        if (!isSafeAvatarUrl(avatarUrl)) {
+          res.status(400).json({
+            error: "Foto profil harus berupa file gambar PNG, JPG, WEBP, atau GIF maksimal 1,5 MB.",
+          });
+          return;
+        }
+        const trimmedAvatar = avatarUrl.trim();
+        if (trimmedAvatar.startsWith("data:")) {
+          const savedAvatar = await saveDataUrlToMediaFile({
+            dataUrl: trimmedAvatar,
+            ownerUserId: ctx.user.id,
+            purpose: "avatar",
+            accessScope: "public",
+            originalName: `avatar-${ctx.user.id}`,
+          });
+          if (!savedAvatar) {
+            res.status(400).json({
+              error: "Foto profil gagal diproses. Gunakan PNG/JPG/WEBP/GIF maksimal 3 MB.",
+            });
+            return;
+          }
+          resolvedAvatarUrl = savedAvatar.url;
+        } else {
+          resolvedAvatarUrl = trimmedAvatar || undefined;
+        }
+      }
+
       if (displayName) provider.displayName = String(displayName).trim();
       if (specialty) provider.specialty = String(specialty).trim();
       if (experienceYears !== undefined)
@@ -1667,9 +1819,22 @@ async function startServer() {
       if (serviceArea) provider.serviceArea = String(serviceArea).trim();
       if (bio) provider.bio = String(bio).trim();
       if (typeof available === "boolean") provider.available = available;
+      if (typeof avatarUrl === "string") {
+        provider.avatarUrl =
+          resolvedAvatarUrl || "/src/assets/images/provider_portrait_regina_1796803096807.jpg";
+      }
       provider.updatedAt = new Date().toISOString();
 
       await repo.updateProvider(provider);
+
+      const ownerUser = await repo.findUserById(ctx.user.id);
+      if (ownerUser) {
+        if (displayName) ownerUser.name = provider.displayName;
+        if (typeof avatarUrl === "string") {
+          ownerUser.avatarUrl = resolvedAvatarUrl;
+        }
+        await repo.updateUser(ownerUser);
+      }
 
       if (serviceArea && provider.serviceArea !== prevArea) {
         const services = await repo.listServices();
@@ -1691,7 +1856,10 @@ async function startServer() {
         summary: `${provider.displayName} memperbarui profil layanan (${provider.serviceArea}).`,
       });
 
-      res.json({ provider });
+      res.json({
+        provider,
+        ...(ownerUser ? { user: repo.toPublicUser(ownerUser) } : {}),
+      });
     }),
   );
 
@@ -2038,16 +2206,25 @@ async function startServer() {
         res.status(403).json({ error: "Akses khusus Admin HomeExa." });
         return;
       }
-      const [allUsers, providers, categories, services, orders, providerChatCounts, storage] =
-        await Promise.all([
-          repo.listUsers(),
-          repo.listProviders(),
-          repo.listCategories(false),
-          repo.listServices(),
-          repo.listOrders(),
-          repo.getProviderChatCountsMap(),
-          repo.getStorageSummary(),
-        ]);
+      const [
+        allUsers,
+        providers,
+        categories,
+        services,
+        orders,
+        galleryItems,
+        providerChatCounts,
+        storage,
+      ] = await Promise.all([
+        repo.listUsers(),
+        repo.listProviders(),
+        repo.listCategories(false),
+        repo.listServices(),
+        repo.listOrders(),
+        repo.listGalleryItems(),
+        repo.getProviderChatCountsMap(),
+        repo.getStorageSummary(),
+      ]);
 
       const customers = allUsers
         .filter((u) => u.role === "customer")
@@ -2060,6 +2237,7 @@ async function startServer() {
         categories,
         services,
         orders,
+        galleryItems,
         report,
         providerChatCounts,
         storage,
@@ -2260,6 +2438,328 @@ async function startServer() {
       });
 
       res.json({ category });
+    }),
+  );
+
+  // Admin Catalog Service & Gallery Management (persisted in SQLite)
+  app.post(
+    "/api/admin/services",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const { name, categoryId, providerId, location, price, unit, durationHours, description, image } =
+        req.body ?? {};
+      if (!name || !categoryId || !price || !description) {
+        res.status(400).json({ error: "Nama layanan, kategori, tarif, dan deskripsi wajib diisi." });
+        return;
+      }
+
+      const category = await repo.findCategoryById(String(categoryId));
+      if (!category) {
+        res.status(400).json({ error: "Kategori layanan tidak ditemukan." });
+        return;
+      }
+
+      let resolvedProviderId: string | undefined;
+      let resolvedLocation = String(location ?? "").trim();
+      if (providerId && String(providerId).trim()) {
+        const prov = await repo.findProviderById(String(providerId).trim());
+        if (!prov) {
+          res.status(400).json({ error: "Mitra penyedia yang dipilih tidak ditemukan." });
+          return;
+        }
+        resolvedProviderId = prov.id;
+        if (!resolvedLocation) {
+          resolvedLocation = prov.serviceArea;
+        }
+      }
+      if (!resolvedLocation) {
+        resolvedLocation = "Jabodetabek";
+      }
+
+      const fallbackImageMap: Record<string, string> = {
+        "home-cleaning": "/assets/aistudio/Gambar_1_090f4dfa.jpeg",
+        "ac-maintenance": "/assets/aistudio/gambar_2_8c3bc53d.jpeg",
+        "balcony-garden": "/assets/aistudio/gambar_6_ed9639c9.jpeg",
+        "ironing-laundry": "/assets/aistudio/gambar_3_e825938a.jpeg",
+      };
+
+      let resolvedImage =
+        fallbackImageMap[category.id] ?? "/assets/aistudio/Gambar_1_090f4dfa.jpeg";
+      const customImage = sanitizeImageDataUrl(image);
+      if (customImage) {
+        const savedImg = await saveDataUrlToMediaFile({
+          dataUrl: customImage,
+          ownerUserId: ctx.user.id,
+          purpose: "service_image",
+          accessScope: "public",
+          originalName: `service-${String(name).trim().slice(0, 40)}.jpg`,
+        });
+        if (!savedImg) {
+          res.status(400).json({
+            error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 3 MB.",
+          });
+          return;
+        }
+        resolvedImage = savedImg.url;
+      } else if (typeof image === "string" && isSafeAvatarUrl(image) && image.trim().length > 0) {
+        resolvedImage = image.trim();
+      }
+
+      const service: MarketplaceService = {
+        id: `srv-${crypto.randomUUID().slice(0, 8)}`,
+        categoryId: category.id,
+        providerId: resolvedProviderId,
+        location: resolvedLocation,
+        name: String(name).trim(),
+        price: Math.max(25000, Number(price)),
+        unit: String(unit || "jam").trim(),
+        durationHours: Math.max(1, Number(durationHours) || 2),
+        rating: 5.0,
+        reviewCount: 0,
+        description: String(description).trim(),
+        image: resolvedImage,
+        active: true,
+        addOns: [],
+      };
+      await repo.createService(service);
+
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_SERVICE_CREATE",
+        entityType: "service",
+        entityId: service.id,
+        summary: `${ctx.user.name} menambahkan paket layanan katalog "${service.name}".`,
+      });
+
+      res.status(201).json({ service });
+    }),
+  );
+
+  app.patch(
+    "/api/admin/services/:id",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const service = await repo.findServiceById(req.params.id);
+      if (!service) {
+        res.status(404).json({ error: "Layanan tidak ditemukan." });
+        return;
+      }
+
+      const {
+        name,
+        categoryId,
+        providerId,
+        location,
+        price,
+        unit,
+        durationHours,
+        description,
+        active,
+        image,
+      } = req.body ?? {};
+
+      if (typeof active === "boolean") service.active = active;
+      if (name && String(name).trim()) service.name = String(name).trim();
+      if (description && String(description).trim()) service.description = String(description).trim();
+      if (categoryId) {
+        const cat = await repo.findCategoryById(String(categoryId));
+        if (!cat) {
+          res.status(400).json({ error: "Kategori layanan tidak ditemukan." });
+          return;
+        }
+        service.categoryId = cat.id;
+      }
+      if (providerId !== undefined) {
+        const cleanProvId = String(providerId ?? "").trim();
+        if (!cleanProvId) {
+          service.providerId = undefined;
+        } else {
+          const prov = await repo.findProviderById(cleanProvId);
+          if (!prov) {
+            res.status(400).json({ error: "Mitra penyedia tidak ditemukan." });
+            return;
+          }
+          service.providerId = prov.id;
+        }
+      }
+      if (location !== undefined && String(location).trim()) {
+        service.location = String(location).trim();
+      }
+      if (price !== undefined) service.price = Math.max(25000, Number(price));
+      if (unit && String(unit).trim()) service.unit = String(unit).trim();
+      if (durationHours !== undefined) service.durationHours = Math.max(1, Number(durationHours));
+
+      if (typeof image === "string" && image.trim().length > 0) {
+        const customImage = sanitizeImageDataUrl(image);
+        if (customImage) {
+          const savedImg = await saveDataUrlToMediaFile({
+            dataUrl: customImage,
+            ownerUserId: ctx.user.id,
+            purpose: "service_image",
+            accessScope: "public",
+            originalName: `service-${service.id}.jpg`,
+          });
+          if (!savedImg) {
+            res.status(400).json({
+              error: "Foto layanan gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 3 MB.",
+            });
+            return;
+          }
+          service.image = savedImg.url;
+        } else if (isSafeAvatarUrl(image)) {
+          service.image = image.trim();
+        }
+      }
+
+      await repo.updateService(service);
+
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_SERVICE_UPDATE",
+        entityType: "service",
+        entityId: service.id,
+        summary: `${ctx.user.name} memperbarui layanan katalog "${service.name}".`,
+      });
+
+      res.json({ service });
+    }),
+  );
+
+  app.delete(
+    "/api/admin/services/:id",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const service = await repo.findServiceById(req.params.id);
+      if (!service) {
+        res.status(404).json({ error: "Layanan tidak ditemukan." });
+        return;
+      }
+      await repo.deleteService(service.id);
+
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_SERVICE_DELETE",
+        entityType: "service",
+        entityId: service.id,
+        summary: `${ctx.user.name} menghapus paket layanan "${service.name}" dari katalog.`,
+      });
+
+      res.json({ ok: true, id: service.id });
+    }),
+  );
+
+  app.post(
+    "/api/admin/gallery",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const { title, categoryId, category, caption, image, providerName, serviceName } =
+        req.body ?? {};
+      if (!title || !caption || !image) {
+        res.status(400).json({ error: "Judul, keterangan, dan foto galeri wajib diisi." });
+        return;
+      }
+
+      let resolvedImage = "";
+      const customImage = sanitizeImageDataUrl(image);
+      if (customImage) {
+        const savedImg = await saveDataUrlToMediaFile({
+          dataUrl: customImage,
+          ownerUserId: ctx.user.id,
+          purpose: "gallery",
+          accessScope: "public",
+          originalName: `gallery-${String(title).trim().slice(0, 40)}.jpg`,
+        });
+        if (!savedImg) {
+          res.status(400).json({
+            error: "Foto galeri gagal disimpan. Gunakan PNG/JPG/WEBP maksimal 3 MB.",
+          });
+          return;
+        }
+        resolvedImage = savedImg.url;
+      } else if (typeof image === "string" && isSafeAvatarUrl(image) && image.trim().length > 0) {
+        resolvedImage = image.trim();
+      } else {
+        res.status(400).json({ error: "Format foto galeri tidak valid." });
+        return;
+      }
+
+      const catObj = categoryId ? await repo.findCategoryById(String(categoryId)) : null;
+      const item: GalleryDocumentationItem = {
+        id: `gal-${crypto.randomUUID().slice(0, 8)}`,
+        title: String(title).trim(),
+        category: String(category || catObj?.name || "Dokumentasi Layanan").trim(),
+        categoryId: catObj?.id ?? (categoryId ? String(categoryId) : undefined),
+        caption: String(caption).trim(),
+        image: resolvedImage,
+        providerName: providerName ? String(providerName).trim() : undefined,
+        serviceName: serviceName ? String(serviceName).trim() : undefined,
+        createdAt: new Date().toISOString(),
+        isWorkDocumentation: true,
+      };
+      await repo.addGalleryItem(item);
+
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_GALLERY_CREATE",
+        entityType: "gallery",
+        entityId: item.id,
+        summary: `${ctx.user.name} menambahkan foto galeri "${item.title}".`,
+      });
+
+      res.status(201).json({ item });
+    }),
+  );
+
+  app.delete(
+    "/api/admin/gallery/:id",
+    asyncHandler(async (req, res) => {
+      const ctx = await getAuthenticatedContext(req);
+      if (!ctx || ctx.user.role !== "admin") {
+        res.status(403).json({ error: "Akses khusus Admin." });
+        return;
+      }
+      const existing = await repo.findGalleryItemById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: "Foto galeri tidak ditemukan." });
+        return;
+      }
+      await repo.deleteGalleryItem(existing.id);
+
+      await repo.recordActivity({
+        actorUserId: ctx.user.id,
+        actorRole: "admin",
+        actorName: ctx.user.name,
+        action: "ADMIN_GALLERY_DELETE",
+        entityType: "gallery",
+        entityId: existing.id,
+        summary: `${ctx.user.name} menghapus foto galeri "${existing.title}".`,
+      });
+
+      res.json({ ok: true, id: existing.id });
     }),
   );
 
@@ -2666,6 +3166,7 @@ ${catalogSummary}
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         hmr: process.env.DISABLE_HMR === "false" ? { server: httpServer } : false,
       },
       appType: "spa",

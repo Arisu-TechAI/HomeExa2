@@ -1089,8 +1089,11 @@ class MarketplaceRepository {
   }
 
   toPublicUser(user: StoredUser): PublicUser {
-    const { passwordHash: _ph, passwordSalt: _ps, ...publicFields } = user;
-    return publicFields;
+    const { passwordHash, passwordSalt: _ps, ...publicFields } = user;
+    return {
+      ...publicFields,
+      hasPassword: Boolean(passwordHash),
+    };
   }
 
   async getAdminCredential(): Promise<AdminCredentialRecord | null> {
@@ -1225,6 +1228,7 @@ class MarketplaceRepository {
       avatarUrl: profile?.avatarUrl,
       emailUpdatedAt: profile?.emailUpdatedAt,
       role: "admin",
+      hasPassword: Boolean(cred || (process.env.ADMIN_PASSCODE?.trim()?.length ?? 0) > 0),
       createdAt: profile?.createdAt ?? cred?.claimedAt ?? new Date().toISOString(),
     };
   }
@@ -1897,6 +1901,20 @@ class MarketplaceRepository {
         Boolean(item.isWorkDocumentation),
       ],
     );
+  }
+
+  async findGalleryItemById(id: string): Promise<GalleryDocumentationItem | null> {
+    await this.init();
+    const rows = await db.query<Record<string, unknown>>(
+      `SELECT * FROM gallery_items WHERE id = $1`,
+      [id],
+    );
+    return rows[0] ? mapGalleryRow(rows[0]) : null;
+  }
+
+  async deleteGalleryItem(id: string): Promise<void> {
+    await this.init();
+    await db.execute(`DELETE FROM gallery_items WHERE id = $1`, [id]);
   }
 
   // Activity Audit Logs

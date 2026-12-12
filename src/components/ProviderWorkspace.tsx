@@ -10,6 +10,7 @@ import {
   FileText,
   MapPin,
   MessageSquare,
+  Pencil,
   Phone,
   Plus,
   Trash2,
@@ -40,7 +41,7 @@ import { SafeImage } from "./SafeImage";
 
 interface ProviderWorkspaceProps {
   authToken?: string | null;
-  onProviderUpdated: (provider: ProviderProfile) => void;
+  onProviderUpdated: (provider: ProviderProfile, user?: import("../types/marketplace").PublicUser) => void;
 }
 
 interface ProviderDashboardPayload {
@@ -68,8 +69,16 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
   const [completionProofUrl, setCompletionProofUrl] = useState<string>("");
   const [completionNote, setCompletionNote] = useState<string>("");
 
-  // Service delete confirmation popup
+  // Service delete confirmation & edit service popup
   const [serviceToDelete, setServiceToDelete] = useState<MarketplaceService | null>(null);
+  const [editingService, setEditingService] = useState<MarketplaceService | null>(null);
+  const [editSrvName, setEditSrvName] = useState("");
+  const [editSrvCategoryId, setEditSrvCategoryId] = useState("home-cleaning");
+  const [editSrvLocation, setEditSrvLocation] = useState("");
+  const [editSrvPrice, setEditSrvPrice] = useState("");
+  const [editSrvUnit, setEditSrvUnit] = useState("jam");
+  const [editSrvDesc, setEditSrvDesc] = useState("");
+  const [editSrvImage, setEditSrvImage] = useState<string>("");
 
   // Rejection reason per order
   const [rejectReason, setRejectReason] = useState<Record<string, string>>({});
@@ -92,6 +101,7 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
   const [profArea, setProfArea] = useState("");
   const [profBio, setProfBio] = useState("");
   const [profAvailable, setProfAvailable] = useState(true);
+  const [profAvatarUrl, setProfAvatarUrl] = useState("");
 
   // Add new service state (Flowchart 4: Kelola Layanan)
   const [newSrvName, setNewSrvName] = useState("");
@@ -102,7 +112,7 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
   const [newSrvDesc, setNewSrvDesc] = useState("");
   const [newSrvImage, setNewSrvImage] = useState<string | undefined>(undefined);
 
-  const loadDashboard = async () => {
+  const loadDashboard = async (updatedUser?: import("../types/marketplace").PublicUser) => {
     setLoading(true);
     setError(null);
     try {
@@ -110,7 +120,7 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
         token: authToken,
       });
       setData(payload);
-      onProviderUpdated(payload.provider);
+      onProviderUpdated(payload.provider, updatedUser);
 
       const p = payload.provider;
       setRevSpecialty(p.specialty);
@@ -128,6 +138,7 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
       setProfArea(p.serviceArea);
       setProfBio(p.bio);
       setProfAvailable(p.available);
+      setProfAvatarUrl(p.avatarUrl);
 
       setNewSrvCategoryId((prev) => prev || p.categoryId);
       setNewSrvLocation((prev) => prev || p.serviceArea);
@@ -243,12 +254,86 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
     }
   };
 
+  const handleProviderAvatarFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    try {
+      const prepared = await prepareCompressedImageUpload(file);
+      setProfAvatarUrl(prepared.dataUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal memproses foto profil.");
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const handleEditServicePhoto = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    try {
+      const prepared = await prepareCompressedImageUpload(file);
+      setEditSrvImage(prepared.dataUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal memproses foto layanan.");
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const openEditService = (srv: MarketplaceService) => {
+    setError(null);
+    setActionMsg(null);
+    setEditingService(srv);
+    setEditSrvName(srv.name);
+    setEditSrvCategoryId(srv.categoryId);
+    setEditSrvLocation(srv.location || data?.provider.serviceArea || "");
+    setEditSrvPrice(String(srv.price));
+    setEditSrvUnit(srv.unit);
+    setEditSrvDesc(srv.description);
+    setEditSrvImage(srv.image);
+  };
+
+  const handleSaveEditService = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingService) return;
+    setBusyServiceId(editingService.id);
+    setError(null);
+    setActionMsg(null);
+    try {
+      await apiRequest(`/api/provider/services/${editingService.id}`, {
+        method: "PATCH",
+        token: authToken,
+        body: {
+          name: editSrvName,
+          categoryId: editSrvCategoryId,
+          location: editSrvLocation,
+          price: Number(editSrvPrice),
+          unit: editSrvUnit,
+          description: editSrvDesc,
+          image: editSrvImage,
+        },
+      });
+      setActionMsg(`Layanan "${editSrvName}" dan fotonya berhasil disimpan ke database.`);
+      setEditingService(null);
+      await loadDashboard();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal memperbarui layanan.");
+    } finally {
+      setBusyServiceId(null);
+    }
+  };
+
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setActionMsg(null);
     try {
-      await apiRequest("/api/provider/profile", {
+      const res = await apiRequest<{
+        provider: ProviderProfile;
+        user?: import("../types/marketplace").PublicUser;
+      }>("/api/provider/profile", {
         method: "PUT",
         token: authToken,
         body: {
@@ -258,11 +343,12 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
           serviceArea: profArea,
           bio: profBio,
           available: profAvailable,
+          avatarUrl: profAvatarUrl,
         },
       });
       setNewSrvLocation(profArea);
-      setActionMsg("Profil penyedia jasa berhasil diperbarui.");
-      await loadDashboard();
+      setActionMsg("Profil & foto penyedia jasa berhasil diperbarui.");
+      await loadDashboard(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal menyimpan profil.");
     }
@@ -884,7 +970,16 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyServiceId === srv.id}
+                        onClick={() => openEditService(srv)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-800 transition-colors hover:border-[#00B4F0] disabled:opacity-60"
+                      >
+                        <Pencil className="h-3.5 w-3.5 text-[#008AC4]" />
+                        <span>Ubah / Foto</span>
+                      </button>
                       <button
                         type="button"
                         disabled={busyServiceId === srv.id}
@@ -983,7 +1078,7 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
                   id="new-srv-price"
                   type="number"
                   min={25000}
-                  step={5000}
+                  step={1000}
                   required
                   value={newSrvPrice}
                   onChange={(e) => setNewSrvPrice(e.target.value)}
@@ -1059,6 +1154,33 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
           className="mt-6 max-w-2xl space-y-4 rounded-2xl border border-slate-200 bg-white p-6"
         >
           <h3 className="text-base font-bold text-slate-950">Kelola Profil Jasa</h3>
+          <div className="flex flex-wrap items-center gap-4 rounded-2xl border border-slate-100 bg-slate-50/70 p-4">
+            <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full border-2 border-white bg-[#6cddff] shadow-xs">
+              <SafeImage
+                src={profAvatarUrl}
+                alt={`Foto ${profName}`}
+                fallbackTitle={profName}
+                className="h-full w-full object-cover object-top"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <p className="text-xs font-bold text-slate-900">Foto Profil Mitra</p>
+              <label
+                htmlFor="provider-avatar-input"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-800 hover:border-[#00B4F0]"
+              >
+                <Camera className="h-3.5 w-3.5 text-[#008AC4]" />
+                <span>Ganti Foto Profil</span>
+                <input
+                  id="provider-avatar-input"
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  onChange={(e) => void handleProviderAvatarFile(e)}
+                  className="sr-only"
+                />
+              </label>
+            </div>
+          </div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label className="block text-xs font-semibold text-slate-700">Nama Tampilan</label>
@@ -1087,7 +1209,7 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
               <input
                 type="number"
                 min={25000}
-                step={5000}
+                step={1000}
                 value={profRate}
                 onChange={(e) => setProfRate(e.target.value)}
                 className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
@@ -1548,6 +1670,165 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
                   </span>
                 </button>
               </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+      {/* POPUP 4: Edit Service & Photo Modal */}
+      <AnimatePresence>
+        {editingService && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-service-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !busyServiceId) setEditingService(null);
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h3 id="edit-service-title" className="text-base font-extrabold text-slate-950">
+                  Ubah Layanan &amp; Foto Katalog
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setEditingService(null)}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveEditService} className="mt-4 space-y-3 text-xs">
+                <div className="flex items-center gap-3">
+                  <div className="h-20 w-28 shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+                    <SafeImage
+                      src={editSrvImage}
+                      alt={editSrvName}
+                      fallbackTitle={editSrvName}
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+                  <label
+                    htmlFor="edit-srv-photo"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-dashed border-[#00B4F0] bg-[#F2FBFF] px-3.5 py-2 font-bold text-[#008AC4] hover:bg-[#E5F7FF]"
+                  >
+                    <Camera className="h-4 w-4" />
+                    <span>Ganti Foto Katalog</span>
+                    <input
+                      id="edit-srv-photo"
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      onChange={(e) => void handleEditServicePhoto(e)}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700">Nama Layanan</label>
+                  <input
+                    type="text"
+                    required
+                    value={editSrvName}
+                    onChange={(e) => setEditSrvName(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block font-semibold text-slate-700">Kategori</label>
+                    <select
+                      value={editSrvCategoryId}
+                      onChange={(e) => setEditSrvCategoryId(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                    >
+                      {categories.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700">Lokasi Layanan</label>
+                    <input
+                      type="text"
+                      required
+                      value={editSrvLocation}
+                      onChange={(e) => setEditSrvLocation(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block font-semibold text-slate-700">Tarif (Rp)</label>
+                    <input
+                      type="number"
+                      min={25000}
+                      step={1000}
+                      required
+                      value={editSrvPrice}
+                      onChange={(e) => setEditSrvPrice(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700">Satuan</label>
+                    <select
+                      value={editSrvUnit}
+                      onChange={(e) => setEditSrvUnit(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="jam">per jam</option>
+                      <option value="unit">per unit</option>
+                      <option value="paket">per paket</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700">Deskripsi</label>
+                  <textarea
+                    rows={3}
+                    required
+                    value={editSrvDesc}
+                    onChange={(e) => setEditSrvDesc(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={busyServiceId === editingService.id}
+                    onClick={() => setEditingService(null)}
+                    className="rounded-xl border border-slate-200 px-4 py-2 font-bold text-slate-700 hover:bg-slate-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busyServiceId === editingService.id}
+                    className="rounded-xl bg-[#00B4F0] px-5 py-2 font-bold text-slate-950 hover:bg-[#38C9FF] disabled:opacity-60"
+                  >
+                    {busyServiceId === editingService.id ? "Menyimpan..." : "Simpan Perubahan"}
+                  </button>
+                </div>
+              </form>
             </motion.div>
           </motion.div>
         )}

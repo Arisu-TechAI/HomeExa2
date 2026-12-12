@@ -656,7 +656,7 @@ export function AuthModal({
                           <input
                             type="number"
                             min={25000}
-                            step={5000}
+                            step={1000}
                             required
                             value={hourlyRate}
                             onChange={(e) => setHourlyRate(e.target.value)}
@@ -721,7 +721,7 @@ export function AuthModal({
                   <p className="mt-0.5">
                     Tetapkan username, email, dan kata sandi Admin utama. Kredensial akan
                     di-hash dengan bcrypt dan disimpan langsung ke tabel{" "}
-                    <span className="font-mono font-semibold">users</span> PostgreSQL.
+                    <span className="font-mono font-semibold">admin_credentials</span> SQLite lokal.
                   </p>
                 </div>
 

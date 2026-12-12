@@ -7,6 +7,10 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
   LogOut,
   Mail,
   MapPin,
@@ -79,6 +83,16 @@ export function AccountProfileView({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
+  // Password change state
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPassFields, setShowPassFields] = useState(false);
+  const [savingPassword, setSavingPassword] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
+
   useEffect(() => {
     setName(user.name);
     setUsername(user.username ?? "");
@@ -146,6 +160,12 @@ export function AccountProfileView({
       return;
     }
 
+    const cleanUsername = username.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+    if (cleanUsername.length > 0 && cleanUsername.length < 3) {
+      setError("Username login minimal 3 karakter (huruf, angka, titik, atau garis bawah).");
+      return;
+    }
+
     const validationErrors = validateProfileUpdateInput({
       name,
       email: trimmedEmail,
@@ -185,6 +205,54 @@ export function AccountProfileView({
       setError(err instanceof Error ? err.message : "Gagal menyimpan perubahan akun.");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
+    setPasswordSuccess(null);
+
+    if (user.hasPassword && !currentPassword) {
+      setPasswordError("Masukkan password saat ini untuk verifikasi.");
+      return;
+    }
+    if (newPassword.length < 6) {
+      setPasswordError("Password baru minimal 6 karakter.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError("Konfirmasi password baru tidak cocok.");
+      return;
+    }
+
+    setSavingPassword(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; user: PublicUser; message?: string }>(
+        "/api/account/password",
+        {
+          method: "PUT",
+          body: {
+            currentPassword: user.hasPassword ? currentPassword : "",
+            newPassword,
+            confirmPassword,
+          },
+        },
+      );
+      if (res.user) {
+        onProfileUpdated({ user: res.user });
+      }
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setIsChangingPassword(false);
+      setPasswordSuccess(
+        res.message || "Password berhasil diperbarui dan tersimpan permanen di database lokal.",
+      );
+    } catch (err) {
+      setPasswordError(err instanceof Error ? err.message : "Gagal memperbarui password.");
+    } finally {
+      setSavingPassword(false);
     }
   };
 
@@ -364,15 +432,14 @@ export function AccountProfileView({
                     htmlFor="edit-profile-username"
                     className="block font-semibold text-slate-600"
                   >
-                    Username Login
+                    Username Login <span className="font-normal text-slate-400">(opsional)</span>
                   </label>
                   <input
                     id="edit-profile-username"
                     type="text"
-                    required
-                    minLength={3}
                     value={username}
                     onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/\s+/g, ""))}
+                    placeholder="misal: lilia.homeexa"
                     className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-[#00B4F0] focus:outline-none"
                   />
                 </div>
@@ -599,6 +666,154 @@ export function AccountProfileView({
             >
               {workspaceLabel}
             </button>
+
+            {/* Security & Password Section */}
+            <div className="mt-5 border-t border-slate-200 pt-5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-950">
+                  <KeyRound className="h-3.5 w-3.5 text-[#008AC4]" />
+                  Keamanan &amp; Password Akun
+                </h3>
+                {!isChangingPassword && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPasswordError(null);
+                      setPasswordSuccess(null);
+                      setIsChangingPassword(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800 hover:border-[#00B4F0]"
+                  >
+                    <Lock className="h-3 w-3 text-[#008AC4]" />
+                    <span>{user.hasPassword ? "Ubah Password" : "Buat Password"}</span>
+                  </button>
+                )}
+              </div>
+
+              {passwordError && (
+                <div
+                  role="alert"
+                  className="mt-2.5 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-2.5 text-[11px] text-red-800"
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+                  <span>{passwordError}</span>
+                </div>
+              )}
+
+              {passwordSuccess && (
+                <div
+                  role="status"
+                  className="mt-2.5 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-2.5 text-[11px] text-emerald-900"
+                >
+                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                  <span>{passwordSuccess}</span>
+                </div>
+              )}
+
+              {isChangingPassword ? (
+                <form onSubmit={handleChangePassword} className="mt-3 space-y-2.5 text-xs">
+                  {user.hasPassword ? (
+                    <div>
+                      <label
+                        htmlFor="account-current-password"
+                        className="block font-semibold text-slate-600"
+                      >
+                        Password Saat Ini
+                      </label>
+                      <input
+                        id="account-current-password"
+                        type={showPassFields ? "text" : "password"}
+                        required
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#00B4F0] focus:outline-none"
+                      />
+                    </div>
+                  ) : (
+                    <p className="rounded-xl border border-[#6cddff]/60 bg-[#F2FBFF] p-2.5 text-[11px] text-slate-700">
+                      Akun pratinjau ini belum memiliki password. Buat password baru agar dapat
+                      login manual menggunakan email/username.
+                    </p>
+                  )}
+
+                  <div>
+                    <label
+                      htmlFor="account-new-password"
+                      className="block font-semibold text-slate-600"
+                    >
+                      Password Baru (min. 6 karakter)
+                    </label>
+                    <input
+                      id="account-new-password"
+                      type={showPassFields ? "text" : "password"}
+                      required
+                      minLength={6}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#00B4F0] focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="account-confirm-password"
+                      className="block font-semibold text-slate-600"
+                    >
+                      Konfirmasi Password Baru
+                    </label>
+                    <input
+                      id="account-confirm-password"
+                      type={showPassFields ? "text" : "password"}
+                      required
+                      minLength={6}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#00B4F0] focus:outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowPassFields((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900"
+                  >
+                    {showPassFields ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    <span>{showPassFields ? "Sembunyikan karakter" : "Tampilkan karakter"}</span>
+                  </button>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={savingPassword}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#00b4f0] px-3 py-2 text-xs font-bold text-[#020618] hover:bg-[#33c6f6] disabled:opacity-60"
+                    >
+                      {savingPassword && <RefreshCw className="h-3.5 w-3.5 animate-spin" />}
+                      <span>{savingPassword ? "Menyimpan..." : "Simpan Password"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingPassword}
+                      onClick={() => {
+                        setIsChangingPassword(false);
+                        setPasswordError(null);
+                        setCurrentPassword("");
+                        setNewPassword("");
+                        setConfirmPassword("");
+                      }}
+                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                    >
+                      Batal
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+                  {user.hasPassword
+                    ? "Password tersimpan aman di database lokal. Anda dapat mengubahnya kapan saja."
+                    : "Belum ada password khusus. Klik Buat Password untuk mengatur sandi login manual."}
+                </p>
+              )}
+            </div>
           </div>
         </div>
       </div>

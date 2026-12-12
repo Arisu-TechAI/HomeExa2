@@ -92,7 +92,8 @@ export async function prepareCompressedImageUpload(
     throw new Error("Ukuran file gambar maksimal 10 MB.");
   }
   const mimeType = file.type || "";
-  if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(mimeType)) {
+  const hasImageExt = /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+  if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(mimeType) && !hasImageExt) {
     throw new Error("Format foto harus berupa JPG, PNG, WEBP, atau GIF.");
   }
   const rawDataUrl = await readAsDataUrl(file);

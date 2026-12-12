@@ -30,6 +30,7 @@ export interface PublicUser {
   emailUpdatedAt?: string;
   role: UserRole;
   customerStatus?: CustomerStatus;
+  hasPassword?: boolean;
   createdAt: string;
 }
 
@@ -188,7 +189,7 @@ export interface ActivityLogEntry {
 }
 
 export interface StorageSummary {
-  dialect: "postgres" | "mysql";
+  dialect: "sqlite" | "postgres" | "mysql";
   mode: string;
   externalConnected: boolean;
   sslEnabled?: boolean;
@@ -220,7 +221,7 @@ export interface MediaFileMetadata {
 
 export interface DatabaseHealthCheckResult {
   ok: boolean;
-  dialect: "postgres" | "mysql";
+  dialect: "sqlite" | "postgres" | "mysql";
   mode: string;
   externalConnected: boolean;
   sslEnabled: boolean;

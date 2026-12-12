@@ -1,6 +1,7 @@
 import {
   Activity,
   BarChart3,
+  Camera,
   CheckCircle2,
   ClipboardList,
   Database,
@@ -10,26 +11,32 @@ import {
   FolderKanban,
   HardDrive,
   History,
+  Images,
   Layers,
   Lock,
   MapPin,
   MessageSquare,
+  Pencil,
+  Plus,
   RefreshCw,
   Search,
   Server,
   ShieldCheck,
   Star,
+  Trash2,
   Unlock,
   Users,
+  X,
   XCircle,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import type {
   ActivityLogEntry,
   AdminReportSummary,
   BookingOrder,
   DatabaseHealthCheckResult,
+  GalleryDocumentationItem,
   MarketplaceService,
   MediaFileMetadata,
   ProviderProfile,
@@ -38,6 +45,7 @@ import type {
   StorageSummary,
 } from "../types/marketplace";
 import { apiRequest, getApiAuthToken } from "../utils/apiClient";
+import { prepareCompressedImageUpload } from "../utils/fileUpload";
 import {
   filterProvidersByVerification,
   formatIDR,
@@ -45,6 +53,7 @@ import {
   type ProviderVerificationFilter,
 } from "../utils/marketplaceRules";
 import { ProviderAdminChatPanel } from "./ProviderAdminChatPanel";
+import { SafeImage } from "./SafeImage";
 import { SecureDocumentPreview } from "./SecureDocumentPreview";
 
 interface AdminOverviewData {
@@ -53,6 +62,7 @@ interface AdminOverviewData {
   categories: ServiceCategory[];
   services: MarketplaceService[];
   orders: BookingOrder[];
+  galleryItems?: GalleryDocumentationItem[];
   report: AdminReportSummary;
   providerChatCounts: Record<string, number>;
   storage?: StorageSummary;
@@ -80,6 +90,36 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
   // Add category form
   const [newCatName, setNewCatName] = useState("");
   const [newCatSummary, setNewCatSummary] = useState("");
+
+  // Admin catalog service add/edit state
+  const [newAdminSrvName, setNewAdminSrvName] = useState("");
+  const [newAdminSrvCategoryId, setNewAdminSrvCategoryId] = useState("home-cleaning");
+  const [newAdminSrvProviderId, setNewAdminSrvProviderId] = useState("");
+  const [newAdminSrvLocation, setNewAdminSrvLocation] = useState("Jabodetabek");
+  const [newAdminSrvPrice, setNewAdminSrvPrice] = useState("125000");
+  const [newAdminSrvUnit, setNewAdminSrvUnit] = useState("jam");
+  const [newAdminSrvDesc, setNewAdminSrvDesc] = useState("");
+  const [newAdminSrvImage, setNewAdminSrvImage] = useState<string>("");
+  const [savingAdminService, setSavingAdminService] = useState(false);
+
+  const [editingAdminService, setEditingAdminService] = useState<MarketplaceService | null>(null);
+  const [editAdminSrvName, setEditAdminSrvName] = useState("");
+  const [editAdminSrvCategoryId, setEditAdminSrvCategoryId] = useState("home-cleaning");
+  const [editAdminSrvProviderId, setEditAdminSrvProviderId] = useState("");
+  const [editAdminSrvLocation, setEditAdminSrvLocation] = useState("");
+  const [editAdminSrvPrice, setEditAdminSrvPrice] = useState("125000");
+  const [editAdminSrvUnit, setEditAdminSrvUnit] = useState("jam");
+  const [editAdminSrvDesc, setEditAdminSrvDesc] = useState("");
+  const [editAdminSrvImage, setEditAdminSrvImage] = useState("");
+  const [busyAdminServiceId, setBusyAdminServiceId] = useState<string | null>(null);
+
+  // Admin gallery photo add/delete state
+  const [newGalTitle, setNewGalTitle] = useState("");
+  const [newGalCategoryId, setNewGalCategoryId] = useState("home-cleaning");
+  const [newGalCaption, setNewGalCaption] = useState("");
+  const [newGalImage, setNewGalImage] = useState("");
+  const [savingAdminGallery, setSavingAdminGallery] = useState(false);
+  const [busyGalleryId, setBusyGalleryId] = useState<string | null>(null);
 
   // Activity logs, media inventory & DB persistence diagnostics state
   const [activityLogs, setActivityLogs] = useState<ActivityLogEntry[]>([]);
@@ -284,6 +324,187 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
       await onMarketplaceMutated();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal memperbarui kategori.");
+    }
+  };
+
+  const handleUploadImageToSetter = async (
+    e: ChangeEvent<HTMLInputElement>,
+    setter: (dataUrl: string) => void,
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError(null);
+    try {
+      const prepared = await prepareCompressedImageUpload(file);
+      setter(prepared.dataUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal memproses gambar.");
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const handleAdminCreateService = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingAdminService(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      await apiRequest("/api/admin/services", {
+        method: "POST",
+        body: {
+          name: newAdminSrvName,
+          categoryId: newAdminSrvCategoryId,
+          providerId: newAdminSrvProviderId || undefined,
+          location: newAdminSrvLocation,
+          price: Number(newAdminSrvPrice),
+          unit: newAdminSrvUnit,
+          description: newAdminSrvDesc,
+          image: newAdminSrvImage || undefined,
+        },
+      });
+      setNewAdminSrvName("");
+      setNewAdminSrvDesc("");
+      setNewAdminSrvImage("");
+      setStatusMsg("Paket layanan katalog baru berhasil disimpan ke database lokal.");
+      await loadOverview();
+      await onMarketplaceMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal menambahkan paket layanan.");
+    } finally {
+      setSavingAdminService(false);
+    }
+  };
+
+  const openEditAdminService = (srv: MarketplaceService) => {
+    setError(null);
+    setStatusMsg(null);
+    setEditingAdminService(srv);
+    setEditAdminSrvName(srv.name);
+    setEditAdminSrvCategoryId(srv.categoryId);
+    setEditAdminSrvProviderId(srv.providerId ?? "");
+    setEditAdminSrvLocation(srv.location ?? "Jabodetabek");
+    setEditAdminSrvPrice(String(srv.price));
+    setEditAdminSrvUnit(srv.unit);
+    setEditAdminSrvDesc(srv.description);
+    setEditAdminSrvImage(srv.image);
+  };
+
+  const handleAdminSaveEditService = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingAdminService) return;
+    setBusyAdminServiceId(editingAdminService.id);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      await apiRequest(`/api/admin/services/${editingAdminService.id}`, {
+        method: "PATCH",
+        body: {
+          name: editAdminSrvName,
+          categoryId: editAdminSrvCategoryId,
+          providerId: editAdminSrvProviderId,
+          location: editAdminSrvLocation,
+          price: Number(editAdminSrvPrice),
+          unit: editAdminSrvUnit,
+          description: editAdminSrvDesc,
+          image: editAdminSrvImage,
+        },
+      });
+      setStatusMsg(`Layanan "${editAdminSrvName}" berhasil diperbarui di katalog.`);
+      setEditingAdminService(null);
+      await loadOverview();
+      await onMarketplaceMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal memperbarui layanan katalog.");
+    } finally {
+      setBusyAdminServiceId(null);
+    }
+  };
+
+  const handleAdminToggleService = async (srv: MarketplaceService) => {
+    setBusyAdminServiceId(srv.id);
+    setError(null);
+    try {
+      await apiRequest(`/api/admin/services/${srv.id}`, {
+        method: "PATCH",
+        body: { active: !srv.active },
+      });
+      setStatusMsg(
+        `Status layanan "${srv.name}" diubah menjadi ${!srv.active ? "Aktif" : "Nonaktif"}.`,
+      );
+      await loadOverview();
+      await onMarketplaceMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal mengubah status layanan.");
+    } finally {
+      setBusyAdminServiceId(null);
+    }
+  };
+
+  const handleAdminDeleteService = async (srv: MarketplaceService) => {
+    setBusyAdminServiceId(srv.id);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      await apiRequest(`/api/admin/services/${srv.id}`, { method: "DELETE" });
+      setStatusMsg(`Layanan "${srv.name}" dihapus dari katalog.`);
+      await loadOverview();
+      await onMarketplaceMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal menghapus layanan.");
+    } finally {
+      setBusyAdminServiceId(null);
+    }
+  };
+
+  const handleAdminAddGallery = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newGalImage) {
+      setError("Pilih file foto galeri terlebih dahulu.");
+      return;
+    }
+    setSavingAdminGallery(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const catName =
+        data?.categories.find((c) => c.id === newGalCategoryId)?.name ?? "Dokumentasi Layanan";
+      await apiRequest("/api/admin/gallery", {
+        method: "POST",
+        body: {
+          title: newGalTitle,
+          categoryId: newGalCategoryId,
+          category: catName,
+          caption: newGalCaption,
+          image: newGalImage,
+        },
+      });
+      setNewGalTitle("");
+      setNewGalCaption("");
+      setNewGalImage("");
+      setStatusMsg("Foto galeri baru berhasil ditambahkan dan tersimpan di database lokal.");
+      await loadOverview();
+      await onMarketplaceMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal menambahkan foto galeri.");
+    } finally {
+      setSavingAdminGallery(false);
+    }
+  };
+
+  const handleAdminDeleteGallery = async (item: GalleryDocumentationItem) => {
+    setBusyGalleryId(item.id);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      await apiRequest(`/api/admin/gallery/${item.id}`, { method: "DELETE" });
+      setStatusMsg(`Foto galeri "${item.title}" berhasil dihapus.`);
+      await loadOverview();
+      await onMarketplaceMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Gagal menghapus foto galeri.");
+    } finally {
+      setBusyGalleryId(null);
     }
   };
 
@@ -762,51 +983,354 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
             </form>
           </div>
 
-          <div className="rounded-2xl border border-slate-200 bg-white p-5">
-            <h3 className="text-sm font-bold text-slate-950">
-              Daftar Paket Layanan Katalog ({data.services.length})
-            </h3>
-            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-              {data.services.map((srv) => {
-                const catName =
-                  data.categories.find((c) => c.id === srv.categoryId)?.name ?? srv.categoryId;
-                return (
-                  <div
-                    key={srv.id}
-                    className="flex items-start justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/70 p-3.5"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-xs font-bold text-slate-950">{srv.name}</span>
-                        <span
-                          className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-2">
+              <h3 className="text-sm font-bold text-slate-950">
+                Daftar Paket Layanan Katalog ({data.services.length})
+              </h3>
+              <div className="mt-3 space-y-3">
+                {data.services.map((srv) => {
+                  const catName =
+                    data.categories.find((c) => c.id === srv.categoryId)?.name ?? srv.categoryId;
+                  return (
+                    <div
+                      key={srv.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/70 p-3.5"
+                    >
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
+                        <div className="h-14 w-20 shrink-0 overflow-hidden rounded-lg border border-slate-200 bg-slate-100">
+                          <SafeImage
+                            src={srv.image}
+                            alt={srv.name}
+                            fallbackTitle={srv.name}
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-slate-950">{srv.name}</span>
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                                srv.active
+                                  ? "bg-emerald-50 text-emerald-700"
+                                  : "bg-slate-200 text-slate-600"
+                              }`}
+                            >
+                              {srv.active ? "Aktif" : "Nonaktif"}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] font-medium text-[#008AC4]">{catName}</p>
+                          <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+                            <span className="inline-flex items-center gap-1">
+                              <MapPin className="h-3 w-3 text-[#008AC4]" />
+                              {srv.location || "Jabodetabek"}
+                            </span>
+                            <span className="inline-flex items-center gap-1">
+                              <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
+                              {srv.rating} ({srv.reviewCount})
+                            </span>
+                            <span className="font-extrabold text-slate-950 tabular-nums">
+                              {formatIDR(srv.price)}/{srv.unit}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busyAdminServiceId === srv.id}
+                          onClick={() => openEditAdminService(srv)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-800 hover:border-[#00B4F0]"
+                        >
+                          <Pencil className="h-3 w-3 text-[#008AC4]" />
+                          <span>Ubah / Foto</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAdminServiceId === srv.id}
+                          onClick={() => void handleAdminToggleService(srv)}
+                          className={`rounded-lg px-2.5 py-1.5 text-[11px] font-bold ${
                             srv.active
-                              ? "bg-emerald-50 text-emerald-700"
-                              : "bg-slate-200 text-slate-600"
+                              ? "bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                              : "bg-slate-200 text-slate-700 hover:bg-slate-300"
                           }`}
                         >
                           {srv.active ? "Aktif" : "Nonaktif"}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-[11px] font-medium text-[#008AC4]">{catName}</p>
-                      <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
-                        <span className="inline-flex items-center gap-1">
-                          <MapPin className="h-3 w-3 text-[#008AC4]" />
-                          {srv.location || "Jabodetabek"}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
-                          {srv.rating} ({srv.reviewCount})
-                        </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAdminServiceId === srv.id}
+                          onClick={() => void handleAdminDeleteService(srv)}
+                          aria-label={`Hapus ${srv.name}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
                       </div>
                     </div>
-                    <span className="shrink-0 text-xs font-extrabold text-slate-950 tabular-nums">
-                      {formatIDR(srv.price)}/{srv.unit}
-                    </span>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
+
+            <form
+              onSubmit={handleAdminCreateService}
+              className="h-fit space-y-3 rounded-2xl border border-slate-200 bg-white p-5"
+            >
+              <h3 className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-950">
+                <Plus className="h-4 w-4 text-[#0099D6]" />
+                Tambah Layanan Katalog
+              </h3>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Nama Layanan</label>
+                <input
+                  type="text"
+                  required
+                  value={newAdminSrvName}
+                  onChange={(e) => setNewAdminSrvName(e.target.value)}
+                  placeholder="Contoh: Cuci AC Split Premium"
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Kategori</label>
+                <select
+                  value={newAdminSrvCategoryId}
+                  onChange={(e) => setNewAdminSrvCategoryId(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                >
+                  {data.categories.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">
+                  Mitra Penanggung Jawab (Opsional)
+                </label>
+                <select
+                  value={newAdminSrvProviderId}
+                  onChange={(e) => setNewAdminSrvProviderId(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">Umum (Semua Mitra Terkait)</option>
+                  {data.providers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.displayName} ({p.serviceArea})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">Tarif (Rp)</label>
+                  <input
+                    type="number"
+                    min={25000}
+                    step={1000}
+                    required
+                    value={newAdminSrvPrice}
+                    onChange={(e) => setNewAdminSrvPrice(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">Satuan</label>
+                  <select
+                    value={newAdminSrvUnit}
+                    onChange={(e) => setNewAdminSrvUnit(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="jam">per jam</option>
+                    <option value="unit">per unit</option>
+                    <option value="paket">per paket</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Area Layanan</label>
+                <input
+                  type="text"
+                  required
+                  value={newAdminSrvLocation}
+                  onChange={(e) => setNewAdminSrvLocation(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Deskripsi</label>
+                <textarea
+                  rows={2}
+                  required
+                  value={newAdminSrvDesc}
+                  onChange={(e) => setNewAdminSrvDesc(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                {newAdminSrvImage && (
+                  <div className="mb-2 h-24 w-full overflow-hidden rounded-xl border border-slate-200">
+                    <SafeImage
+                      src={newAdminSrvImage}
+                      alt="Pratinjau foto layanan"
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+                )}
+                <label
+                  htmlFor="admin-new-srv-photo"
+                  className="flex cursor-pointer items-center justify-between rounded-xl border border-dashed border-[#00B4F0] bg-[#F2FBFF] px-3.5 py-2.5 text-xs font-semibold text-slate-700 hover:bg-[#ECF9FF]"
+                >
+                  <span className="flex items-center gap-2">
+                    <Camera className="h-4 w-4 text-[#008AC4]" />
+                    <span>{newAdminSrvImage ? "Foto siap diunggah" : "Unggah Foto Katalog"}</span>
+                  </span>
+                  <span className="font-bold text-[#008AC4]">Pilih</span>
+                  <input
+                    id="admin-new-srv-photo"
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => void handleUploadImageToSetter(e, setNewAdminSrvImage)}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+              <button
+                type="submit"
+                disabled={savingAdminService}
+                className="w-full rounded-xl bg-[#00B4F0] px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-[#38C9FF] disabled:opacity-60"
+              >
+                {savingAdminService ? "Menyimpan..." : "Simpan ke Katalog"}
+              </button>
+            </form>
+          </div>
+
+          {/* Galeri Dokumentasi Management */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-2">
+              <h3 className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-950">
+                <Images className="h-4 w-4 text-[#0099D6]" />
+                Foto Galeri &amp; Dokumentasi ({data.galleryItems?.length ?? 0})
+              </h3>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {(data.galleryItems ?? []).map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-start justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/70 p-3"
+                  >
+                    <div className="flex min-w-0 items-start gap-3">
+                      <div className="h-14 w-16 shrink-0 overflow-hidden rounded-lg border border-slate-200 bg-slate-100">
+                        <SafeImage
+                          src={item.image}
+                          alt={item.title}
+                          fallbackTitle={item.title}
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-bold text-slate-950">{item.title}</p>
+                        <p className="text-[11px] font-medium text-[#008AC4]">{item.category}</p>
+                        <p className="mt-0.5 line-clamp-2 text-[11px] text-slate-600">
+                          {item.caption}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyGalleryId === item.id}
+                      onClick={() => void handleAdminDeleteGallery(item)}
+                      aria-label={`Hapus foto ${item.title}`}
+                      className="shrink-0 rounded-lg border border-red-200 bg-red-50 p-1.5 text-red-700 hover:bg-red-100 disabled:opacity-60"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <form
+              onSubmit={handleAdminAddGallery}
+              className="h-fit space-y-3 rounded-2xl border border-slate-200 bg-white p-5"
+            >
+              <h3 className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-950">
+                <Camera className="h-4 w-4 text-[#0099D6]" />
+                Tambah Foto Galeri
+              </h3>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Judul Foto</label>
+                <input
+                  type="text"
+                  required
+                  value={newGalTitle}
+                  onChange={(e) => setNewGalTitle(e.target.value)}
+                  placeholder="Contoh: Hasil Deep Cleaning Ruang Tamu"
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Kategori</label>
+                <select
+                  value={newGalCategoryId}
+                  onChange={(e) => setNewGalCategoryId(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                >
+                  {data.categories.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">Keterangan</label>
+                <textarea
+                  rows={2}
+                  required
+                  value={newGalCaption}
+                  onChange={(e) => setNewGalCaption(e.target.value)}
+                  placeholder="Deskripsi singkat hasil pengerjaan..."
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                {newGalImage && (
+                  <div className="mb-2 h-24 w-full overflow-hidden rounded-xl border border-slate-200">
+                    <SafeImage
+                      src={newGalImage}
+                      alt="Pratinjau foto galeri"
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+                )}
+                <label
+                  htmlFor="admin-new-gal-photo"
+                  className="flex cursor-pointer items-center justify-between rounded-xl border border-dashed border-[#00B4F0] bg-[#F2FBFF] px-3.5 py-2.5 text-xs font-semibold text-slate-700 hover:bg-[#ECF9FF]"
+                >
+                  <span className="flex items-center gap-2">
+                    <Camera className="h-4 w-4 text-[#008AC4]" />
+                    <span>{newGalImage ? "Foto galeri siap" : "Pilih Foto Galeri"}</span>
+                  </span>
+                  <span className="font-bold text-[#008AC4]">Pilih</span>
+                  <input
+                    id="admin-new-gal-photo"
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => void handleUploadImageToSetter(e, setNewGalImage)}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+              <button
+                type="submit"
+                disabled={savingAdminGallery}
+                className="w-full rounded-xl bg-[#00B4F0] px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-[#38C9FF] disabled:opacity-60"
+              >
+                {savingAdminGallery ? "Menyimpan..." : "Simpan ke Galeri"}
+              </button>
+            </form>
           </div>
         </div>
       )}
@@ -1373,6 +1897,184 @@ export function AdminWorkspace({ onMarketplaceMutated }: AdminWorkspaceProps) {
             onClose={() => setChatProvider(null)}
             onMessageSent={() => void loadOverview()}
           />
+        )}
+      </AnimatePresence>
+
+      {/* Edit Catalog Service & Image Modal for Admin */}
+      <AnimatePresence>
+        {editingAdminService && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-edit-srv-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !busyAdminServiceId) {
+                setEditingAdminService(null);
+              }
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h3 id="admin-edit-srv-title" className="text-base font-extrabold text-slate-950">
+                  Ubah Paket Layanan &amp; Foto Katalog
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setEditingAdminService(null)}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleAdminSaveEditService} className="mt-4 space-y-3 text-xs">
+                <div className="flex items-center gap-3">
+                  <div className="h-20 w-28 shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+                    <SafeImage
+                      src={editAdminSrvImage}
+                      alt={editAdminSrvName}
+                      fallbackTitle={editAdminSrvName}
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+                  <label
+                    htmlFor="admin-edit-srv-photo"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-dashed border-[#00B4F0] bg-[#F2FBFF] px-3.5 py-2 font-bold text-[#008AC4] hover:bg-[#E5F7FF]"
+                  >
+                    <Camera className="h-4 w-4" />
+                    <span>Ganti Foto Katalog</span>
+                    <input
+                      id="admin-edit-srv-photo"
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => void handleUploadImageToSetter(e, setEditAdminSrvImage)}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700">Nama Layanan</label>
+                  <input
+                    type="text"
+                    required
+                    value={editAdminSrvName}
+                    onChange={(e) => setEditAdminSrvName(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block font-semibold text-slate-700">Kategori</label>
+                    <select
+                      value={editAdminSrvCategoryId}
+                      onChange={(e) => setEditAdminSrvCategoryId(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                    >
+                      {data.categories.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700">Area Layanan</label>
+                    <input
+                      type="text"
+                      required
+                      value={editAdminSrvLocation}
+                      onChange={(e) => setEditAdminSrvLocation(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block font-semibold text-slate-700">Tarif (Rp)</label>
+                    <input
+                      type="number"
+                      min={25000}
+                      step={1000}
+                      required
+                      value={editAdminSrvPrice}
+                      onChange={(e) => setEditAdminSrvPrice(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700">Satuan</label>
+                    <select
+                      value={editAdminSrvUnit}
+                      onChange={(e) => setEditAdminSrvUnit(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="jam">per jam</option>
+                      <option value="unit">per unit</option>
+                      <option value="paket">per paket</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700">Mitra</label>
+                  <select
+                    value={editAdminSrvProviderId}
+                    onChange={(e) => setEditAdminSrvProviderId(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="">Umum (Semua Mitra Terkait)</option>
+                    {data.providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.displayName} ({p.serviceArea})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700">Deskripsi</label>
+                  <textarea
+                    rows={3}
+                    required
+                    value={editAdminSrvDesc}
+                    onChange={(e) => setEditAdminSrvDesc(e.target.value)}
+                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={busyAdminServiceId === editingAdminService.id}
+                    onClick={() => setEditingAdminService(null)}
+                    className="rounded-xl border border-slate-200 px-4 py-2 font-bold text-slate-700 hover:bg-slate-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busyAdminServiceId === editingAdminService.id}
+                    className="rounded-xl bg-[#00B4F0] px-5 py-2 font-bold text-slate-950 hover:bg-[#38C9FF] disabled:opacity-60"
+                  >
+                    {busyAdminServiceId === editingAdminService.id ? "Menyimpan..." : "Simpan Perubahan"}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </motion.div>
         )}
       </AnimatePresence>
     </section>
