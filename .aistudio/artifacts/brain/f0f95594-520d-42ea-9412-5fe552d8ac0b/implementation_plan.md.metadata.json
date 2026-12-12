@@ -1,0 +1,6 @@
+{
+  "summary":  "Rencana arsitektur penyimpanan permanen HomeExa menggunakan database eksternal (PostgreSQL/MySQL), penyimpanan file terkompresi di database, manajemen sesi berbasis database, migrasi data awal idempoten, dan sistem Log Aktivitas di Dashboard Admin.",
+  "updatedAt":  "2026-12-12T13:43:33.485332374Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}
