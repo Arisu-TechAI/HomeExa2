@@ -286,6 +286,21 @@ export function CustomerOrdersPanel({
                         <MapPin className="h-3.5 w-3.5 text-[#008AC4]" />
                         {order.address}
                       </span>
+                      {order.locationCoords && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <a
+                            href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                              `${order.locationCoords.lat},${order.locationCoords.lng}`,
+                            )}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-xs font-bold text-[#008AC4] underline hover:text-slate-950"
+                          >
+                            Lihat Pin Google Maps
+                          </a>
+                        </>
+                      )}
                     </p>
                     {order.notes && (
                       <p className="mt-1 text-xs text-slate-500">Catatan Anda: {order.notes}</p>

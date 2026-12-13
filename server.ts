@@ -3023,6 +3023,18 @@ async function startServer() {
     }),
   );
 
+  // Public runtime browser key config (reads provisioned VITE_GOOGLE_MAPS_API_KEY secret)
+  app.get("/api/maps/config", (_req, res) => {
+    const mapsKey =
+      process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() ||
+      process.env.GOOGLE_MAPS_API_KEY?.trim() ||
+      "";
+    res.json({
+      enabled: Boolean(mapsKey),
+      apiKey: mapsKey,
+    });
+  });
+
   // Google Maps Server-Side Reverse Geocoding Proxy
   app.get("/api/maps/reverse-geocode", async (req, res) => {
     const coords = sanitizeLocationCoords({

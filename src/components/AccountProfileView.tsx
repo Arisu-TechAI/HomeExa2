@@ -14,6 +14,7 @@ import {
   LogOut,
   Mail,
   MapPin,
+  Navigation,
   Pencil,
   Phone,
   RefreshCw,
@@ -22,17 +23,21 @@ import {
   Trash2,
   User,
 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import type { BookingOrder, ProviderProfile, PublicUser } from "../types/marketplace";
 import { apiRequest } from "../utils/apiClient";
 import { prepareCompressedImageUpload } from "../utils/fileUpload";
 import {
   canChangeEmail,
+  formatCoordinatesLabel,
   formatIDR,
   formatRemainingCooldown,
   validateProfileUpdateInput,
+  type LocationCoords,
 } from "../utils/marketplaceRules";
 import { BackupRestoreCard } from "./BackupRestoreCard";
+import { GoogleMapsAddressPicker } from "./GoogleMapsAddressPicker";
 import { SafeImage } from "./SafeImage";
 
 interface AccountProfileViewProps {
@@ -80,6 +85,8 @@ export function AccountProfileView({
   const [email, setEmail] = useState(user.email);
   const [phone, setPhone] = useState(user.phone);
   const [address, setAddress] = useState(user.address);
+  const [locationCoords, setLocationCoords] = useState<LocationCoords | null>(null);
+  const [isMapPickerOpen, setIsMapPickerOpen] = useState(false);
   const [avatarDraft, setAvatarDraft] = useState(effectiveAvatar);
 
   const [saving, setSaving] = useState(false);
@@ -102,6 +109,8 @@ export function AccountProfileView({
     setEmail(user.email);
     setPhone(user.phone);
     setAddress(user.address);
+    setLocationCoords(null);
+    setIsMapPickerOpen(false);
     setAvatarDraft(user.avatarUrl || provider?.avatarUrl || "");
   }, [user, provider]);
 
@@ -145,6 +154,8 @@ export function AccountProfileView({
     setEmail(user.email);
     setPhone(user.phone);
     setAddress(user.address);
+    setLocationCoords(null);
+    setIsMapPickerOpen(false);
     setAvatarDraft(effectiveAvatar);
     setError(null);
     setIsEditing(false);
@@ -199,6 +210,7 @@ export function AccountProfileView({
       );
       onProfileUpdated(res);
       setIsEditing(false);
+      setIsMapPickerOpen(false);
       setSuccessMsg(
         trimmedEmail !== user.email.toLowerCase()
           ? "Informasi akun dan email berhasil diperbarui. Perubahan email berikutnya dapat dilakukan dalam 1x24 jam."
@@ -491,20 +503,74 @@ export function AccountProfileView({
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="edit-profile-address"
-                    className="block font-semibold text-slate-600"
-                  >
-                    Alamat Utama
-                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="edit-profile-address"
+                      className="inline-flex items-center gap-1 font-semibold text-slate-600"
+                    >
+                      <MapPin className="h-3.5 w-3.5 text-[#008AC4]" />
+                      <span>Alamat Utama</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setIsMapPickerOpen((prev) => !prev)}
+                      aria-expanded={isMapPickerOpen}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                        isMapPickerOpen
+                          ? "bg-[#00b4f0] text-[#020618]"
+                          : "border border-[#6cddff] bg-[#ECF9FF] text-[#0077AA] hover:bg-[#D8F3FF]"
+                      }`}
+                    >
+                      <Navigation className="h-3 w-3" />
+                      <span>{isMapPickerOpen ? "Tutup Google Maps" : "Ambil Lokasi Google Maps"}</span>
+                    </button>
+                  </div>
                   <textarea
                     id="edit-profile-address"
                     rows={2}
                     required
                     value={address}
                     onChange={(e) => setAddress(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#00B4F0] focus:outline-none"
+                    placeholder="Jalan, nomor rumah/apartemen, kecamatan, dan kota"
+                    className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#00B4F0] focus:outline-none"
                   />
+                  {locationCoords && (
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-600">
+                      <span className="inline-flex items-center gap-1 font-medium text-[#008AC4]">
+                        <MapPin className="h-3 w-3" />
+                        Pin Google Maps: {formatCoordinatesLabel(locationCoords)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setLocationCoords(null)}
+                        className="font-semibold text-slate-500 hover:text-slate-900"
+                      >
+                        Hapus Pin
+                      </button>
+                    </div>
+                  )}
+
+                  <AnimatePresence initial={false}>
+                    {isMapPickerOpen && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: "auto" }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.24, ease: "easeOut" }}
+                        className="mt-2.5 overflow-hidden"
+                      >
+                        <GoogleMapsAddressPicker
+                          initialAddress={address}
+                          initialCoords={locationCoords}
+                          onSelectLocation={({ address: nextAddress, coords }) => {
+                            setAddress(nextAddress);
+                            setLocationCoords(coords);
+                          }}
+                          onClose={() => setIsMapPickerOpen(false)}
+                        />
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
 
                 <div className="flex items-center gap-2 pt-1">

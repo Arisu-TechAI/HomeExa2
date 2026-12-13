@@ -7,6 +7,8 @@ import {
   FileText,
   KeyRound,
   LogIn,
+  MapPin,
+  Navigation,
   ShieldCheck,
   Upload,
   UserPlus,
@@ -22,6 +24,8 @@ import type {
 } from "../types/marketplace";
 import { apiRequest } from "../utils/apiClient";
 import { prepareDocumentUpload } from "../utils/fileUpload";
+import { formatCoordinatesLabel, type LocationCoords } from "../utils/marketplaceRules";
+import { GoogleMapsAddressPicker } from "./GoogleMapsAddressPicker";
 
 export interface AuthSuccessPayload {
   token?: string;
@@ -62,6 +66,9 @@ export function AuthModal({
   const [regEmail, setRegEmail] = useState("");
   const [regPhone, setRegPhone] = useState("");
   const [regAddress, setRegAddress] = useState("");
+  const [regLocationCoords, setRegLocationCoords] = useState<LocationCoords | null>(null);
+  const [isRegMapOpen, setIsRegMapOpen] = useState(false);
+  const [isAreaMapOpen, setIsAreaMapOpen] = useState(false);
   const [regPassword, setRegPassword] = useState("");
   const [showRegPassword, setShowRegPassword] = useState(false);
 
@@ -585,15 +592,70 @@ export function AuthModal({
                 </div>
 
                 <div>
-                  <label className="text-xs font-bold text-slate-800">Alamat Lengkap</label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1 text-xs font-bold text-slate-800">
+                      <MapPin className="h-3.5 w-3.5 text-[#008AC4]" />
+                      <span>Alamat Lengkap</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setIsRegMapOpen((prev) => !prev)}
+                      aria-expanded={isRegMapOpen}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                        isRegMapOpen
+                          ? "bg-[#00b4f0] text-[#020618]"
+                          : "border border-[#6cddff] bg-[#ECF9FF] text-[#0077AA] hover:bg-[#D8F3FF]"
+                      }`}
+                    >
+                      <Navigation className="h-3 w-3" />
+                      <span>{isRegMapOpen ? "Tutup Google Maps" : "Ambil Lokasi Google Maps"}</span>
+                    </button>
+                  </div>
                   <textarea
                     required
                     rows={2}
                     value={regAddress}
                     onChange={(e) => setRegAddress(e.target.value)}
                     placeholder="Jalan, nomor rumah/apartemen, kecamatan, dan kota"
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm focus:border-[#00B4F0] focus:outline-none"
+                    className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm focus:border-[#00B4F0] focus:outline-none"
                   />
+                  {regLocationCoords && (
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-600">
+                      <span className="inline-flex items-center gap-1 font-medium text-[#008AC4]">
+                        <MapPin className="h-3 w-3" />
+                        Pin Google Maps: {formatCoordinatesLabel(regLocationCoords)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setRegLocationCoords(null)}
+                        className="font-semibold text-slate-500 hover:text-slate-900"
+                      >
+                        Hapus Pin
+                      </button>
+                    </div>
+                  )}
+
+                  <AnimatePresence initial={false}>
+                    {isRegMapOpen && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: "auto" }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.24, ease: "easeOut" }}
+                        className="mt-2.5 overflow-hidden"
+                      >
+                        <GoogleMapsAddressPicker
+                          initialAddress={regAddress}
+                          initialCoords={regLocationCoords}
+                          onSelectLocation={({ address: nextAddress, coords }) => {
+                            setRegAddress(nextAddress);
+                            setRegLocationCoords(coords);
+                          }}
+                          onClose={() => setIsRegMapOpen(false)}
+                        />
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
 
                 {role === "provider" && (
@@ -617,7 +679,19 @@ export function AuthModal({
                         </select>
                       </div>
                       <div>
-                        <label className="text-xs font-bold text-slate-700">Area Layanan / Lokasi</label>
+                        <div className="flex items-center justify-between gap-1">
+                          <label className="text-xs font-bold text-slate-700">
+                            Area Layanan / Lokasi
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setIsAreaMapOpen((prev) => !prev)}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0077AA] hover:underline"
+                          >
+                            <Navigation className="h-3 w-3" />
+                            <span>{isAreaMapOpen ? "Tutup Peta" : "Pilih via Maps"}</span>
+                          </button>
+                        </div>
                         <input
                           type="text"
                           required
@@ -665,6 +739,27 @@ export function AuthModal({
                         </div>
                       </div>
                     </div>
+
+                    <AnimatePresence initial={false}>
+                      {isAreaMapOpen && (
+                        <motion.div
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: "auto" }}
+                          exit={{ opacity: 0, height: 0 }}
+                          transition={{ duration: 0.24, ease: "easeOut" }}
+                          className="overflow-hidden"
+                        >
+                          <GoogleMapsAddressPicker
+                            initialAddress={serviceArea}
+                            initialCoords={null}
+                            onSelectLocation={({ address: nextArea }) => {
+                              setServiceArea(nextArea);
+                            }}
+                            onClose={() => setIsAreaMapOpen(false)}
+                          />
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
 
                     <div>
                       <label className="text-xs font-bold text-slate-700">Bio Singkat</label>

@@ -26,8 +26,45 @@ import {
   type LocationCoords,
 } from "../utils/marketplaceRules";
 
-const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY ?? "").trim();
+const BUILD_MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY ?? "").trim();
 const DEFAULT_CENTER: LocationCoords = { lat: -6.208763, lng: 106.845599 };
+
+let cachedRuntimeMapsKey: string | null = BUILD_MAPS_API_KEY || null;
+
+function useMapsApiKey(): { apiKey: string; loading: boolean } {
+  const [apiKey, setApiKey] = useState<string>(() => cachedRuntimeMapsKey ?? BUILD_MAPS_API_KEY);
+  const [loading, setLoading] = useState<boolean>(() => !cachedRuntimeMapsKey);
+
+  useEffect(() => {
+    if (cachedRuntimeMapsKey) {
+      setApiKey(cachedRuntimeMapsKey);
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    fetch("/api/maps/config")
+      .then((res) => res.json())
+      .then((data: { apiKey?: string }) => {
+        if (cancelled) return;
+        const resolved = (data?.apiKey ?? "").trim();
+        if (resolved) {
+          cachedRuntimeMapsKey = resolved;
+          setApiKey(resolved);
+        }
+      })
+      .catch(() => {
+        // Ignore config fetch failure and fall back to manual input notice
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return { apiKey, loading };
+}
 
 interface GoogleMapsAddressPickerProps {
   initialAddress: string;
@@ -56,7 +93,18 @@ export function GoogleMapsAddressPicker({
   onSelectLocation,
   onClose,
 }: GoogleMapsAddressPickerProps) {
-  if (!MAPS_API_KEY) {
+  const { apiKey, loading } = useMapsApiKey();
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 rounded-2xl border border-[#6cddff]/80 bg-[#F4FBFF] p-4 text-xs font-semibold text-slate-700">
+        <Loader2 className="h-4 w-4 animate-spin text-[#008AC4]" />
+        <span>Menyiapkan peta Google Maps...</span>
+      </div>
+    );
+  }
+
+  if (!apiKey) {
     return (
       <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
         <div className="flex items-start justify-between gap-2">
@@ -87,7 +135,7 @@ export function GoogleMapsAddressPicker({
 
   return (
     <APIProvider
-      apiKey={MAPS_API_KEY}
+      apiKey={apiKey}
       language="id"
       region="ID"
       libraries={["places", "marker"]}
@@ -571,3 +619,81 @@ function MapsPickerInner({
     </div>
   );
 }
+
+interface GoogleMapsLocationPreviewProps {
+  coords: LocationCoords;
+  address?: string;
+  label?: string;
+}
+
+export function GoogleMapsLocationPreview({
+  coords,
+  address,
+  label = "Lokasi Pin Google Maps",
+}: GoogleMapsLocationPreviewProps) {
+  const { apiKey } = useMapsApiKey();
+  const safeCoords = sanitizeLocationCoords(coords);
+  if (!safeCoords) return null;
+
+  const googleMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+    `${safeCoords.lat},${safeCoords.lng}`,
+  )}`;
+
+  return (
+    <div className="mt-2.5 space-y-2 rounded-xl border border-[#6cddff]/70 bg-[#F4FBFF] p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <span className="inline-flex items-center gap-1 font-bold text-[#008AC4]">
+          <MapPin className="h-3.5 w-3.5" />
+          <span>
+            {label} ({formatCoordinatesLabel(safeCoords)})
+          </span>
+        </span>
+        <a
+          href={googleMapsUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="font-bold text-[#0077AA] underline hover:text-slate-950"
+        >
+          Buka di Google Maps
+        </a>
+      </div>
+
+      {apiKey && (
+        <div className="relative h-40 w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100">
+          <APIProvider
+            apiKey={apiKey}
+            language="id"
+            region="ID"
+            libraries={["marker"]}
+          >
+            <GoogleMap
+              key={`${safeCoords.lat},${safeCoords.lng}`}
+              defaultCenter={safeCoords}
+              defaultZoom={16}
+              mapId="DEMO_MAP_ID"
+              gestureHandling="cooperative"
+              streetViewControl={false}
+              mapTypeControl={false}
+              fullscreenControl={false}
+              internalUsageAttributionIds={["gmp_mcp_codeassist_v1_aistudio"]}
+              style={{ width: "100%", height: "100%" }}
+            >
+              <AdvancedMarker
+                position={safeCoords}
+                title={address || label}
+              >
+                <Pin
+                  background="#00B4F0"
+                  borderColor="#020618"
+                  glyphColor="#020618"
+                  scale={1.05}
+                />
+              </AdvancedMarker>
+            </GoogleMap>
+          </APIProvider>
+        </div>
+      )}
+    </div>
+  );
+}
+

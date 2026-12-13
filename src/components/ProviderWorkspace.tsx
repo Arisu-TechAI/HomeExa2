@@ -10,6 +10,7 @@ import {
   FileText,
   MapPin,
   MessageSquare,
+  Navigation,
   Pencil,
   Phone,
   Plus,
@@ -32,10 +33,13 @@ import type {
 import { apiRequest } from "../utils/apiClient";
 import { prepareCompressedImageUpload, prepareDocumentUpload } from "../utils/fileUpload";
 import {
-  formatCoordinatesLabel,
   formatIDR,
   getOrderStatusLabel,
 } from "../utils/marketplaceRules";
+import {
+  GoogleMapsAddressPicker,
+  GoogleMapsLocationPreview,
+} from "./GoogleMapsAddressPicker";
 import { ProviderAdminChatPanel } from "./ProviderAdminChatPanel";
 import { SafeImage } from "./SafeImage";
 
@@ -99,6 +103,7 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
   const [profSpecialty, setProfSpecialty] = useState("");
   const [profRate, setProfRate] = useState("120000");
   const [profArea, setProfArea] = useState("");
+  const [profMapOpen, setProfMapOpen] = useState(false);
   const [profBio, setProfBio] = useState("");
   const [profAvailable, setProfAvailable] = useState(true);
   const [profAvatarUrl, setProfAvatarUrl] = useState("");
@@ -1216,7 +1221,17 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-700">Area Layanan</label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-700">Area Layanan</label>
+                <button
+                  type="button"
+                  onClick={() => setProfMapOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0077AA] hover:underline"
+                >
+                  <Navigation className="h-3 w-3" />
+                  <span>{profMapOpen ? "Tutup Google Maps" : "Ambil dari Google Maps"}</span>
+                </button>
+              </div>
               <input
                 type="text"
                 value={profArea}
@@ -1225,6 +1240,28 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
               />
             </div>
           </div>
+
+          <AnimatePresence initial={false}>
+            {profMapOpen && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                transition={{ duration: 0.24, ease: "easeOut" }}
+                className="overflow-hidden"
+              >
+                <GoogleMapsAddressPicker
+                  initialAddress={profArea}
+                  initialCoords={null}
+                  onSelectLocation={({ address: nextArea }) => {
+                    setProfArea(nextArea);
+                  }}
+                  onClose={() => setProfMapOpen(false)}
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           <div>
             <label className="block text-xs font-semibold text-slate-700">Bio Profesional</label>
             <textarea
@@ -1340,9 +1377,11 @@ export function ProviderWorkspace({ authToken, onProviderUpdated }: ProviderWork
                       {inspectedOrder.address}
                     </p>
                     {inspectedOrder.locationCoords && (
-                      <p className="mt-1 font-mono text-[11px] text-[#008AC4] tabular-nums">
-                        Koordinat Maps: {formatCoordinatesLabel(inspectedOrder.locationCoords)}
-                      </p>
+                      <GoogleMapsLocationPreview
+                        coords={inspectedOrder.locationCoords}
+                        address={inspectedOrder.address}
+                        label="Pin Lokasi Kunjungan Pelanggan"
+                      />
                     )}
                   </div>
                   <div className="px-4 py-3">
